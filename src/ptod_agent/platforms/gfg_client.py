@@ -188,7 +188,10 @@ async def submit_solution(slug: str, code: str, cookie: str = "", dry_run: bool 
             "platform": "gfg",
             "slug": slug,
             "status": "missing_credentials",
-            "action_required": "Set GFG_COOKIE (note: GFG private submission endpoint is not yet wired)",
+            "action_required": (
+                "Set GFG_COOKIE via: uv run python scripts/update_tokens.py --sync-render "
+                "(GFG submit endpoint is not yet wired)"
+            ),
             "submitted": False,
             "code": code,
         }
@@ -197,7 +200,8 @@ async def submit_solution(slug: str, code: str, cookie: str = "", dry_run: bool 
         "slug": slug,
         "status": "not_implemented",
         "action_required": (
-            "GFG private submission endpoint is not yet wired; keep DRY_RUN=true or wire a verified endpoint"
+            "GFG submit endpoint is not yet wired: copy the POST Request URL, headers (cookie/CSRF), "
+            'and JSON body from DevTools Network (Fetch/XHR) for the request returning {"results": {"submission_id": "..."}}'
         ),
         "submitted": False,
         "reason": "GFG has no public submission API; wire verified session endpoint when ready.",

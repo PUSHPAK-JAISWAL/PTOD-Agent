@@ -9,6 +9,7 @@ dry_run_override: ContextVar[bool | None] = ContextVar("dry_run_override", defau
 
 FENCED_CODE_RE = re.compile(r"```([a-zA-Z0-9_+-]*)[ \t]*\r?\n(.*?)```", re.DOTALL)
 ALERT_STATUSES = {"auth_expired", "blocked_by_challenge", "missing_credentials", "syntax_error", "error"}
+REFRESH_TOKENS_HINT = "Update tokens: uv run python scripts/update_tokens.py --sync-render"
 
 BROWSER_HEADERS = {
     "User-Agent": (
@@ -98,6 +99,9 @@ async def send_notification(webhook_url: str, results: list[dict], dry_run: bool
             if detail:
                 line += f" | {compact_text(str(detail), 180)}"
         lines.append(line)
+
+    if has_alert:
+        lines.append(REFRESH_TOKENS_HINT)
 
     content = "\n".join(lines)[:1900]
     try:

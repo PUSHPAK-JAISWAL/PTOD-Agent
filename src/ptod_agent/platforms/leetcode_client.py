@@ -161,7 +161,8 @@ async def fetch_daily_problem(timeout: float = 30.0) -> dict:
 
 
 CHALLENGE_MARKERS = ("just a moment", "cf-chl", "turnstile")
-AUTH_REFRESH_MSG = "Refresh LEETCODE_SESSION and LEETCODE_CSRFTOKEN"
+UPDATE_TOKENS_CMD = "uv run python scripts/update_tokens.py --sync-render"
+AUTH_REFRESH_MSG = f"Refresh LEETCODE_SESSION and LEETCODE_CSRFTOKEN via: {UPDATE_TOKENS_CMD}"
 
 
 def _is_challenge_html(body: str) -> bool:
@@ -185,7 +186,7 @@ async def submit_solution(
             "platform": "leetcode",
             "slug": slug,
             "status": "missing_credentials",
-            "action_required": "Set LEETCODE_SESSION and LEETCODE_CSRFTOKEN",
+            "action_required": f"Set LEETCODE_SESSION and LEETCODE_CSRFTOKEN via: {UPDATE_TOKENS_CMD}",
             "submitted": False,
             "code": code,
         }
@@ -213,10 +214,7 @@ async def submit_solution(
                     "platform": "leetcode",
                     "slug": slug,
                     "status": "blocked_by_challenge",
-                    "action_required": (
-                        "LeetCode returned a Cloudflare challenge; verify cookies or refresh "
-                        "LEETCODE_SESSION and LEETCODE_CSRFTOKEN"
-                    ),
+                    "action_required": f"LeetCode returned a Cloudflare challenge; refresh cookies via: {UPDATE_TOKENS_CMD}",
                     "http_status": resp.status_code,
                     "submitted": False,
                 }

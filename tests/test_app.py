@@ -1,7 +1,9 @@
 import asyncio
+import importlib.util
 import json
 import subprocess
 import sys
+from pathlib import Path
 from types import SimpleNamespace
 
 import httpx
@@ -905,11 +907,144 @@ async def test_send_notification_summary_empty_and_error(monkeypatch):
     assert "[ALERT]" in content
     assert "auth_expired" in content
     assert "Refresh LEETCODE_SESSION" in content
+    assert "scripts/update_tokens.py --sync-render" in content
     assert "SECRET_GENERATED_CODE_SHOULD_NOT_LEAK" not in content
     assert "ALSO_HIDDEN" not in content
+
+    posted.clear()
+    missing_results = [{"platform": "gfg", "slug": "bridge", "status": "missing_credentials"}]
+    assert await send_notification("https://hooks.example.test/abc", missing_results, dry_run=False) is True
+    assert "scripts/update_tokens.py --sync-render" in posted[0][1]["content"]
 
     async def _fail_handler(method, url, kwargs):
         raise httpx.ConnectError("network down")
 
     monkeypatch.setattr("ptod_agent.runtime.httpx.AsyncClient", _fake_async_client_cls(_fail_handler))
     assert await send_notification("https://hooks.example.test/abc", results, dry_run=False) is False
+
+
+def _load_update_tokens_module():
+    script_path = Path(__file__).resolve().parent.parent / "scripts" / "update_tokens.py"
+    spec = importlib.util.spec_from_file_location("update_tokens", script_path)
+    assert spec and spec.loader
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_update_env_file_preserves_comments_and_unrelated_keys(tmp_path):
+    mod = _load_update_tokens_module()
+    env_file = tmp_path / ".env"
+    env_file.write_text(
+        "# header comment\n"
+        "GROQ_API_KEY=keep-groq\n"
+        "AGENT_SECRET=keep-secret\n"
+        "DRY_RUN=true\n"
+        "\n"
+        "LEETCODE_SESSION=old-session\n"
+        "GFG_COOKIE=old-gfg\n",
+        encoding="utf-8",
+    )
+
+    changed = mod.update_env_file(
+        env_file,
+        {
+            "LEETCODE_SESSION": "new-session",
+            "LEETCODE_CSRFTOKEN": "new-csrf",
+            "GFG_COOKIE": "",
+            "TUF_COOKIE": "a=1; b=2",
+        },
+    )
+
+    assert changed == ["LEETCODE_SESSION", "LEETCODE_CSRFTOKEN", "TUF_COOKIE"]
+    text = env_file.read_text(encoding="utf-8")
+    assert "# header comment" in text
+    assert "GROQ_API_KEY=keep-groq" in text
+    assert "AGENT_SECRET=keep-secret" in text
+    assert "DRY_RUN=true" in text
+    assert "LEETCODE_SESSION=new-session" in text
+    assert "GFG_COOKIE=old-gfg" in text
+    assert "LEETCODE_CSRFTOKEN=new-csrf" in text
+    assert 'TUF_COOKIE="a=1; b=2"' in text
+
+
+def test_sync_render_env_vars_per_key_and_deploy_flag(monkeypatch):
+    mod = _load_update_tokens_module()
+    calls = []
+
+    class _FakeSyncClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, exc, tb):
+            return False
+
+        def put(self, url, **kwargs):
+            calls.append(("PUT", url, kwargs.get("json"), kwargs.get("headers")))
+            return _json_response(200, {"key": url.rsplit("/", 1)[-1]}, url=url)
+
+        def post(self, url, **kwargs):
+            calls.append(("POST", url, kwargs.get("json"), kwargs.get("headers")))
+            return _json_response(201, {"id": "dep-1"}, url=url)
+
+    monkeypatch.setattr(mod.httpx, "Client", _FakeSyncClient)
+
+    res_no_deploy = mod.sync_render_env_vars(
+        "srv-123",
+        "api-key-test",
+        {"LEETCODE_SESSION": "sess-1", "GFG_COOKIE": "", "LEETCODE_CSRFTOKEN": "csrf-1"},
+        trigger_deploy=False,
+    )
+    assert len(res_no_deploy) == 2
+    assert all(r["ok"] for r in res_no_deploy)
+    assert [c[0] for c in calls] == ["PUT", "PUT"]
+    assert calls[0][1] == "https://api.render.com/v1/services/srv-123/env-vars/LEETCODE_SESSION"
+    assert calls[0][2] == {"value": "sess-1"}
+    assert calls[1][1] == "https://api.render.com/v1/services/srv-123/env-vars/LEETCODE_CSRFTOKEN"
+    assert all(not c[1].endswith("/env-vars") for c in calls)
+
+    calls.clear()
+    res_with_deploy = mod.sync_render_env_vars(
+        "srv-123",
+        "api-key-test",
+        {"LEETCODE_SESSION": "sess-1"},
+        trigger_deploy=True,
+    )
+    assert len(res_with_deploy) == 2
+    assert [c[0] for c in calls] == ["PUT", "POST"]
+    assert calls[1][1] == "https://api.render.com/v1/services/srv-123/deploys"
+
+
+def test_verify_leetcode_session(monkeypatch):
+    mod = _load_update_tokens_module()
+    responses = [
+        _json_response(200, {"data": {"userStatus": {"isSignedIn": True, "username": "coder123"}}}),
+        _json_response(200, {"data": {"userStatus": {"isSignedIn": False, "username": ""}}}),
+        _text_response(403, "Forbidden"),
+    ]
+
+    class _FakeSyncClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, exc, tb):
+            return False
+
+        def post(self, url, **kwargs):
+            return responses.pop(0)
+
+    monkeypatch.setattr(mod.httpx, "Client", _FakeSyncClient)
+
+    assert mod.verify_leetcode_session("s", "c") == (True, "coder123")
+    ok_expired, reason_expired = mod.verify_leetcode_session("s", "c")
+    assert ok_expired is False
+    assert "expired" in reason_expired.lower() or "invalid" in reason_expired.lower()
+    ok_http, reason_http = mod.verify_leetcode_session("s", "c")
+    assert ok_http is False
+    assert "403" in reason_http

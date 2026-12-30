@@ -133,7 +133,10 @@ async def submit_solution(
             "platform": "tuf",
             "slug": slug,
             "status": "missing_credentials",
-            "action_required": "Set TUF_COOKIE or TUF_TOKEN (note: TUF private submission endpoint is not yet wired)",
+            "action_required": (
+                "Set TUF_COOKIE or TUF_TOKEN via: uv run python scripts/update_tokens.py --sync-render "
+                "(TUF submit endpoint is not yet wired)"
+            ),
             "submitted": False,
             "code": code,
         }

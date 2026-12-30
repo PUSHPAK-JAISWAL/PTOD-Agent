@@ -57,7 +57,17 @@ If you upgrade to Groq's Developer Tier (`1K RPM`, `250K TPM`), you can raise `L
 - **Enable live LeetCode submission:** copy your own `LEETCODE_SESSION` and `csrftoken` values from browser DevTools (`Application -> Cookies -> https://leetcode.com`) into local `.env` (never commit) and Render environment variables, then set `DRY_RUN=false`.
 - **When tokens expire or change:** the service stays **healthy** (`GET /health` still returns `200 OK`); only that platform returns `auth_expired` with an `action_required` message while the other platforms keep running.
 - **Automatic alerts:** set `NOTIFY_WEBHOOK_URL` (Discord or any compatible JSON webhook) to receive daily run summaries and immediate `auth_expired` / failure alerts.
-- **Refresh expired tokens:** update the env var in Render (triggers an automatic restart) and in your local `.env`.
+- **Refresh expired tokens:** run the interactive helper script (uses hidden prompts, validates your LeetCode session, and preserves unrelated `.env` keys):
+  ```powershell
+  uv run python scripts/update_tokens.py
+  ```
+- **Sync updated tokens to Render:** add `RENDER_API_KEY` and `RENDER_SERVICE_ID` to `.env`, then run:
+  ```powershell
+  uv run python scripts/update_tokens.py --sync-render
+  ```
+  This uses Render's safe per-key endpoint (`PUT /v1/services/{id}/env-vars/{key}`) so unrelated environment variables are never wiped. Add `--deploy` to trigger an immediate redeploy, or `--from-env` to push existing `.env` token values without prompting.
+- **Webhook alerts:** when `NOTIFY_WEBHOOK_URL` is configured, failure/expiry alerts include the exact `uv run python scripts/update_tokens.py --sync-render` refresh command.
+- **Capture the real GFG submit request (DevTools):** open **Network -> Fetch/XHR**, click **Submit** on a problem, find the `POST` request whose **Response** is `{"results": {"submission_id": "..."}}` (ignore Meta/Facebook Pixel `CompleteRegistration` events), and inspect its **Request URL**, **Payload**, and auth headers/cookies.
 
 ## Tests & Lint
 
