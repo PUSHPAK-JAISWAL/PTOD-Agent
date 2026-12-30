@@ -26,6 +26,9 @@ requires = ["uv_build>=0.14.0,<0.15.0"]
 build-backend = "uv_build"
 
 [dependency-groups]
+capture = [
+    "playwright>=1.66.1",
+]
 dev = [
     "pytest>=9.2.0",
     "ruff>=0.17.8",

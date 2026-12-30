@@ -69,6 +69,28 @@ If you upgrade to Groq's Developer Tier (`1K RPM`, `250K TPM`), you can raise `L
 - **Webhook alerts:** when `NOTIFY_WEBHOOK_URL` is configured, failure/expiry alerts include the exact `uv run python scripts/update_tokens.py --sync-render` refresh command.
 - **Capture the real GFG submit request (DevTools):** open **Network -> Fetch/XHR**, click **Submit** on a problem, find the `POST` request whose **Response** is `{"results": {"submission_id": "..."}}` (ignore Meta/Facebook Pixel `CompleteRegistration` events), and inspect its **Request URL**, **Payload**, and auth headers/cookies.
 
+### Interactive Browser Token & API Capture
+
+Alternatively, use the optional Playwright helper script. It opens a **visible** Chromium window (`headless=False` by default) so you can sign in and submit manually past any Google Sign-In, OTP, Turnstile, or reCAPTCHA challenge (no bypass).
+
+One-time optional install (kept out of the production Docker image):
+
+```powershell
+uv sync --group capture
+uv run playwright install chromium
+```
+
+Run the capture helper:
+
+```powershell
+uv run python scripts/capture_session.py
+```
+
+Optional flags: `--platforms gfg,tuf`, `--sync-render`, `--deploy`, `--user-data-dir .capture/browser_profile`.
+
+- **Tokens:** saved directly to gitignored `.env` (values are never printed).
+- **API schema:** a redacted summary containing only header names and JSON key shapes (zero values) is saved to gitignored `.capture/summary.json`. Share `.capture/summary.json` to wire GFG and TUF submit endpoints cleanly.
+
 ## Tests & Lint
 
 ```powershell

@@ -1048,3 +1048,120 @@ def test_verify_leetcode_session(monkeypatch):
     ok_http, reason_http = mod.verify_leetcode_session("s", "c")
     assert ok_http is False
     assert "403" in reason_http
+
+
+def _load_capture_session_module():
+    repo_root = str(Path(__file__).resolve().parent.parent)
+    added = repo_root not in sys.path
+    if added:
+        sys.path.insert(0, repo_root)
+    try:
+        script_path = Path(repo_root) / "scripts" / "capture_session.py"
+        spec = importlib.util.spec_from_file_location("capture_session", script_path)
+        assert spec and spec.loader
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        return module
+    finally:
+        if added and repo_root in sys.path:
+            sys.path.remove(repo_root)
+
+
+def test_capture_session_imports_without_playwright():
+    script = (
+        "import sys; "
+        "import scripts.capture_session; "
+        "assert 'playwright' not in sys.modules"
+    )
+    proc = subprocess.run([sys.executable, "-c", script], check=False, capture_output=True, text=True)
+    assert proc.returncode == 0, proc.stderr or proc.stdout
+
+
+def test_capture_should_capture_request():
+    mod = _load_capture_session_module()
+    assert mod.should_capture_request("POST", "https://leetcode.com/problems/two-sum/submit/") is True
+    assert mod.should_capture_request("POST", "https://practiceapi.geeksforgeeks.org/api/latest/submit/") is True
+    assert mod.should_capture_request("GET", "https://leetcode.com/submissions/detail/1/check/") is True
+    assert mod.should_capture_request("GET", "https://backend-go.takeuforward.org/api/v1/auth/me") is True
+    assert mod.should_capture_request("GET", "https://www.geeksforgeeks.org/api/metainfo/sample") is True
+    assert mod.should_capture_request("GET", "https://leetcode.com/problemset/") is False
+
+    assert mod.should_capture_request("POST", "https://www.facebook.com/tr/") is False
+    assert mod.should_capture_request("POST", "https://www.google-analytics.com/g/collect") is False
+    assert mod.should_capture_request("POST", "https://www.clarity.ms/collect") is False
+    assert mod.should_capture_request("POST", "https://www.google.com/recaptcha/api2/reload") is False
+    assert mod.should_capture_request("POST", "https://challenges.cloudflare.com/turnstile/v0/api") is False
+
+
+def test_capture_filter_cookie_header():
+    mod = _load_capture_session_module()
+    cookies = [
+        {"domain": ".geeksforgeeks.org", "name": "session_id", "value": "abc"},
+        {"domain": "practice.geeksforgeeks.org", "name": "gfg_csrf", "value": "xyz"},
+        {"domain": ".geeksforgeeks.org", "name": "_ga", "value": "track1"},
+        {"domain": ".geeksforgeeks.org", "name": "_ga_12345", "value": "track2"},
+        {"domain": ".geeksforgeeks.org", "name": "_fbp", "value": "track3"},
+        {"domain": ".geeksforgeeks.org", "name": "_clck", "value": "track4"},
+        {"domain": ".geeksforgeeks.org", "name": "g_state", "value": "track5"},
+        {"domain": ".leetcode.com", "name": "LEETCODE_SESSION", "value": "wrong-domain"},
+    ]
+    header = mod.filter_cookie_header(cookies, "geeksforgeeks.org")
+    assert header == "session_id=abc; gfg_csrf=xyz"
+    assert "_ga" not in header
+    assert "_fbp" not in header
+    assert "_clck" not in header
+    assert "g_state" not in header
+    assert "wrong-domain" not in header
+
+
+def test_capture_extract_json_keys_no_secret_values():
+    mod = _load_capture_session_module()
+    payload = {
+        "typed_code": "SECRET_CODE_VALUE",
+        "results": {"submission_id": "SECRET_SUB_ID", "count": 3, "ok": True, "err": None},
+        "items": [{"nested": "SECRET_NESTED"}],
+    }
+    schema = mod.extract_json_keys(payload)
+    serialized = json.dumps(schema)
+    assert schema["typed_code"] == "str"
+    assert schema["results"] == {"submission_id": "str", "count": "int", "ok": "bool", "err": "null"}
+    assert schema["items"] == ["dict"]
+    assert mod.extract_json_keys({"a": {"b": ["SECRET_DEEP"]}}) == {"a": {"b": ["<item>"]}}
+    assert "SECRET_CODE_VALUE" not in serialized
+    assert "SECRET_SUB_ID" not in serialized
+    assert "SECRET_NESTED" not in serialized
+
+
+def test_capture_sanitize_exchange_strips_all_values():
+    mod = _load_capture_session_module()
+    entry = mod.sanitize_exchange(
+        method="post",
+        url="https://practiceapi.geeksforgeeks.org/api/submit?token=SUPER_SECRET_QS&page=1",
+        status=200,
+        req_headers={
+            "Authorization": "Bearer SUPER_SECRET_BEARER",
+            "Cookie": "session=SUPER_SECRET_COOKIE",
+            "X-CSRFToken": "SUPER_SECRET_CSRF",
+            "Content-Type": "application/json",
+        },
+        req_body=json.dumps({"code": "SECRET_CODE", "lang": "python3"}),
+        resp_body=json.dumps({"results": {"submission_id": "123456"}}),
+    )
+    serialized = json.dumps(entry)
+    assert entry["method"] == "POST"
+    assert entry["status"] == 200
+    assert entry["request_header_names"] == ["authorization", "content-type", "cookie", "x-csrftoken"]
+    assert entry["auth_headers_present"] == ["authorization", "cookie", "x-csrftoken"]
+    assert entry["request_body_keys"] == {"code": "str", "lang": "str"}
+    assert entry["response_body_keys"] == {"results": {"submission_id": "str"}}
+    assert "token=%3Credacted%3E" in entry["url"]
+    assert "page=1" in entry["url"]
+    for leaked in (
+        "SUPER_SECRET_QS",
+        "SUPER_SECRET_BEARER",
+        "SUPER_SECRET_COOKIE",
+        "SUPER_SECRET_CSRF",
+        "SECRET_CODE",
+        "123456",
+    ):
+        assert leaked not in serialized
