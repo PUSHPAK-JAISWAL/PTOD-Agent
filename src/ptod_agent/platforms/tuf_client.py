@@ -37,9 +37,51 @@ def _find_slug_from_html(html: str) -> tuple[str, str]:
     raise ValueError("Could not locate today's TUF POTD problem link")
 
 
+STARTER_MAP_RE = re.compile(r'\\?"starterCodeByLanguage\\?"\s*:\s*\{', re.DOTALL)
+PY_VALUE_RE = re.compile(r'"(?:python3|python)"\s*:\s*"((?:[^"\\]|\\.)*)"')
+
+
 def _extract_python_starter(text: str) -> str:
+    map_match = STARTER_MAP_RE.search(text)
+    if map_match:
+        window = text[map_match.start() : map_match.start() + 8000]
+        normalized = window.replace(r'\"', '"').replace(r"\\", "\\")
+        py_match = PY_VALUE_RE.search(normalized)
+        if py_match:
+            try:
+                return json.loads(f'"{py_match.group(1)}"')
+            except json.JSONDecodeError:
+                return py_match.group(1).replace(r"\n", "\n").replace(r"\t", "\t")
+
     match = re.search(r"class Solution:\s+def\s+[a-zA-Z0-9_]+\([^)]*\):", text)
     return match.group(0) if match else ""
+
+
+def _clean_statement(raw_html: str, title: str) -> str:
+    soup = BeautifulSoup(raw_html, "html.parser")
+    for tag in soup.find_all(["script", "style", "nav", "footer", "button"]):
+        tag.decompose()
+    lines = [line.strip() for line in html_to_text(str(soup)).splitlines() if line.strip()]
+    cleaned: list[str] = []
+    skip_promo = False
+    norm_title = " ".join(title.split()).lower()
+    for line in lines:
+        low = line.lower()
+        if low == "fun facts" or low.startswith("fun fact "):
+            break
+        if "still unsure what the problem is asking" in low:
+            skip_promo = True
+            continue
+        if skip_promo:
+            if low == "explain problem":
+                skip_promo = False
+            continue
+        if low in ("companies", "explain problem"):
+            continue
+        if not cleaned and " ".join(line.split()).lower() == norm_title:
+            continue
+        cleaned.append(line)
+    return "\n".join(cleaned)[:4000]
 
 
 async def fetch_daily_problem(timeout: float = 30.0) -> dict:
@@ -54,12 +96,13 @@ async def fetch_daily_problem(timeout: float = 30.0) -> dict:
 
         soup = BeautifulSoup(prob_resp.text, "html.parser")
         heading = soup.find("h1")
-        title = heading.get_text(strip=True) if heading else slug.replace("-", " ").title()
+        raw_title = heading.get_text(" ", strip=True) if heading else slug.replace("-", " ").title()
+        title = " ".join(raw_title.split())
         main_block = soup.find("main") or soup.body
-        statement = html_to_text(str(main_block))[:4000] if main_block else ""
+        statement = _clean_statement(str(main_block), title) if main_block else ""
         starter_code = _extract_python_starter(prob_resp.text)
 
-        if next_data:
+        if not starter_code and next_data:
             serialized = json.dumps(next_data)
             code_match = _extract_python_starter(serialized)
             if code_match:

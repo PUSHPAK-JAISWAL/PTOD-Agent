@@ -1,14 +1,17 @@
 import asyncio
 import json
+import re
 import time
 
 from ptod_agent.config import Settings
-from ptod_agent.runtime import compact_text, extract_python_code
+from ptod_agent.runtime import check_python_syntax, compact_text, extract_python_code
 
 SYSTEM_PROMPT = (
     "Solve the coding problem in Python matching the starter signature. "
     "Output only valid Python code with minimal comments. No prose."
 )
+
+RETRY_IN_RE = re.compile(r"try again in\s+(?:(\d+)m)?(\d+(?:\.\d+)?)(ms|s)", re.IGNORECASE)
 
 
 def build_llm(settings: Settings):
@@ -84,9 +87,24 @@ async def run_potd_agent_async(settings: Settings, platforms: list[str]) -> dict
             async with semaphore:
                 ai_msg = await _invoke_llm_with_backoff(llm, messages, settings.llm_max_retries)
 
-            code = extract_python_code(_message_text(ai_msg))
-            if not code:
-                raise RuntimeError("LLM returned empty solution")
+            usage = _extract_usage(ai_msg)
+            raw_text = _message_text(ai_msg)
+            code = extract_python_code(raw_text)
+            syntax_ok, syntax_error = check_python_syntax(code)
+            if not syntax_ok:
+                result = {
+                    "platform": platform,
+                    "title": title,
+                    "slug": slug,
+                    "status": "syntax_error",
+                    "syntax_ok": False,
+                    "syntax_error": syntax_error,
+                    "code": raw_text,
+                    "elapsed_ms": int((time.perf_counter() - started) * 1000),
+                }
+                if usage:
+                    result["usage"] = usage
+                return result
 
             if platform == "leetcode":
                 submit_args = {
@@ -106,23 +124,31 @@ async def run_potd_agent_async(settings: Settings, platforms: list[str]) -> dict
                     if isinstance(submit_result, dict)
                     else str(submit_result)
                 )
-                return {
+                result = {
                     "platform": platform,
                     "title": title,
                     "slug": slug,
                     "status": "error",
+                    "syntax_ok": True,
                     "elapsed_ms": int((time.perf_counter() - started) * 1000),
                     "error": str(error_msg),
                 }
+                if usage:
+                    result["usage"] = usage
+                return result
 
-            return {
+            result = {
                 "platform": platform,
                 "title": title,
                 "slug": slug,
                 "status": status,
+                "syntax_ok": True,
                 "elapsed_ms": int((time.perf_counter() - started) * 1000),
                 "submit": submit_result,
             }
+            if usage:
+                result["usage"] = usage
+            return result
         except Exception as exc:  # noqa: BLE001
             return {
                 "platform": platform,
@@ -164,15 +190,29 @@ def _is_rate_limit_error(exc: Exception) -> bool:
 def _retry_after_seconds(exc: Exception) -> float | None:
     response = getattr(exc, "response", None)
     headers = getattr(response, "headers", None)
-    if not headers:
+    if headers:
+        raw = headers.get("retry-after") or headers.get("Retry-After")
+        if raw is not None:
+            try:
+                return max(0.0, min(float(raw), 60.0))
+            except (TypeError, ValueError):
+                pass
+    match = RETRY_IN_RE.search(str(exc))
+    if match:
+        minutes = int(match.group(1) or 0)
+        amount = float(match.group(2))
+        unit = match.group(3).lower()
+        seconds = minutes * 60.0 + (amount / 1000.0 if unit == "ms" else amount)
+        return max(0.0, min(seconds, 60.0))
+    return None
+
+
+def _extract_usage(msg) -> dict | None:
+    meta = getattr(msg, "usage_metadata", None)
+    if not isinstance(meta, dict):
         return None
-    raw = headers.get("retry-after") or headers.get("Retry-After")
-    if raw is None:
-        return None
-    try:
-        return max(0.0, min(float(raw), 60.0))
-    except (TypeError, ValueError):
-        return None
+    usage = {k: meta[k] for k in ("input_tokens", "output_tokens", "total_tokens") if k in meta}
+    return usage or None
 
 
 def _message_text(msg) -> str:

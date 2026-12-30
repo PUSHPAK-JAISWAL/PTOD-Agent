@@ -1,3 +1,4 @@
+import ast
 import re
 from contextvars import ContextVar
 
@@ -50,6 +51,17 @@ def extract_python_code(text: str) -> str:
         if lang.strip().lower() in ("python", "py", "python3"):
             return block.strip()
     return matches[0][1].strip()
+
+
+def check_python_syntax(code: str) -> tuple[bool, str]:
+    if not code or not code.strip():
+        return False, "empty code"
+    try:
+        ast.parse(code)
+    except SyntaxError as exc:
+        detail = f"line {exc.lineno}: {exc.msg}" if exc.lineno else str(exc.msg)
+        return False, detail
+    return True, ""
 
 
 def effective_dry_run(default_value: bool) -> bool:

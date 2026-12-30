@@ -23,6 +23,15 @@ function toIstString(epochMs) {
   return new Date(epochMs + IST_OFFSET_MS).toISOString().replace("T", " ").slice(0, 19) + " IST";
 }
 
+export {
+  IST_OFFSET_MS,
+  KV_TTL_SECONDS,
+  WINDOW_DURATION_MS,
+  getIstParts,
+  randomTargetMs,
+  toIstString,
+};
+
 function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }

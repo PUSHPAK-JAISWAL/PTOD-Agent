@@ -4,14 +4,56 @@ import subprocess
 import sys
 from types import SimpleNamespace
 
+import httpx
 import pytest
 from fastapi.testclient import TestClient
 
 from ptod_agent import agent
 from ptod_agent.config import Settings, get_settings
-from ptod_agent.main import app
+from ptod_agent.main import _run_lock, app
 from ptod_agent.platforms import gfg_client, leetcode_client, tuf_client
-from ptod_agent.runtime import compact_text, dry_run_override, extract_python_code
+from ptod_agent.runtime import (
+    check_python_syntax,
+    compact_text,
+    dry_run_override,
+    extract_python_code,
+)
+
+
+def _fake_async_client_cls(handler):
+    class _FakeAsyncClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, exc_type, exc, tb):
+            return False
+
+        async def get(self, url, **kwargs):
+            return await handler("GET", url, kwargs)
+
+        async def post(self, url, **kwargs):
+            return await handler("POST", url, kwargs)
+
+    return _FakeAsyncClient
+
+
+def _json_response(status_code: int, payload, url: str = "https://example.test") -> httpx.Response:
+    return httpx.Response(
+        status_code,
+        json=payload,
+        request=httpx.Request("GET", url),
+    )
+
+
+def _text_response(status_code: int, text: str, url: str = "https://example.test") -> httpx.Response:
+    return httpx.Response(
+        status_code,
+        text=text,
+        request=httpx.Request("GET", url),
+    )
 
 
 @pytest.fixture(autouse=True)
@@ -296,3 +338,446 @@ def test_tuf_slug_parser():
     slug, url = tuf_client._find_slug_from_html(html)
     assert slug == "count-subarrays-with-given-sum"
     assert url == "https://takeuforward.org/practice/dsa/count-subarrays-with-given-sum"
+
+
+def test_check_python_syntax():
+    assert check_python_syntax("class Solution:\n    def f(self):\n        return 1\n") == (True, "")
+    ok, err = check_python_syntax("def broken(:\n    pass")
+    assert ok is False
+    assert "line 1" in err
+    assert check_python_syntax("   \n  ") == (False, "empty code")
+
+
+@pytest.mark.anyio
+async def test_agent_syntax_error_skips_submit(monkeypatch):
+    submit_called = False
+
+    async def _lc_fetch(timeout: float = 30.0):
+        return {
+            "platform": "leetcode",
+            "title": "Two Sum",
+            "slug": "two-sum",
+            "question_id": "1",
+            "starter_code": "class Solution:\n    pass",
+            "statement": "Find two indices.",
+            "status": "ok",
+        }
+
+    async def _fake_submit(**kwargs):
+        nonlocal submit_called
+        submit_called = True
+        return {"status": "dry_run", "submitted": False}
+
+    class _FakeLLM:
+        async def ainvoke(self, messages):
+            return SimpleNamespace(
+                content="```python\ndef broken(:\n    return 1\n```",
+                usage_metadata={"input_tokens": 50, "output_tokens": 12, "total_tokens": 62},
+            )
+
+    monkeypatch.setattr(leetcode_client, "fetch_daily_problem", _lc_fetch)
+    monkeypatch.setattr(leetcode_client, "submit_solution", _fake_submit)
+    monkeypatch.setattr(agent, "build_llm", lambda settings: _FakeLLM())
+
+    settings = Settings(groq_api_key="dummy-key", dry_run=True)
+    result = await agent.run_potd_agent_async(settings, ["leetcode"])
+    item = result["results"][0]
+    assert submit_called is False
+    assert item["status"] == "syntax_error"
+    assert item["syntax_ok"] is False
+    assert "line 1" in item["syntax_error"]
+    assert "def broken(:" in item["code"]
+    assert item["usage"] == {"input_tokens": 50, "output_tokens": 12, "total_tokens": 62}
+
+
+@pytest.mark.anyio
+async def test_agent_retries_429_and_reports_usage(monkeypatch):
+    calls = 0
+    sleeps = []
+
+    async def _fake_sleep(delay: float):
+        sleeps.append(delay)
+
+    class _RateLimitError(Exception):
+        status_code = 429
+
+    class _FakeLLM:
+        async def ainvoke(self, messages):
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                raise _RateLimitError("Rate limit reached. Please try again in 1.25s.")
+            return SimpleNamespace(
+                content="def solve():\n    return 42",
+                usage_metadata={"input_tokens": 80, "output_tokens": 15, "total_tokens": 95},
+            )
+
+    async def _lc_fetch(timeout: float = 30.0):
+        return {
+            "platform": "leetcode",
+            "title": "Sample",
+            "slug": "sample",
+            "question_id": "7",
+            "starter_code": "def solve():\n    pass",
+            "statement": "Return 42.",
+            "status": "ok",
+        }
+
+    monkeypatch.setattr(agent.asyncio, "sleep", _fake_sleep)
+    monkeypatch.setattr(leetcode_client, "fetch_daily_problem", _lc_fetch)
+    monkeypatch.setattr(agent, "build_llm", lambda settings: _FakeLLM())
+
+    settings = Settings(groq_api_key="dummy-key", llm_max_retries=3, dry_run=True)
+    token = dry_run_override.set(True)
+    try:
+        result = await agent.run_potd_agent_async(settings, ["leetcode"])
+    finally:
+        dry_run_override.reset(token)
+
+    assert calls == 2
+    assert sleeps == [1.25]
+    item = result["results"][0]
+    assert item["status"] == "dry_run"
+    assert item["syntax_ok"] is True
+    assert item["usage"] == {"input_tokens": 80, "output_tokens": 15, "total_tokens": 95}
+
+
+def test_agent_retry_after_header_and_ms_message():
+    resp = SimpleNamespace(headers={"retry-after": "3.5"})
+    exc_header = SimpleNamespace(response=resp)
+    assert agent._retry_after_seconds(exc_header) == 3.5
+
+    exc_ms = Exception("Please try again in 500ms")
+    assert agent._retry_after_seconds(exc_ms) == 0.5
+
+
+@pytest.mark.anyio
+async def test_leetcode_fetch_primary_graphql(monkeypatch):
+    async def _handler(method, url, kwargs):
+        assert method == "POST"
+        assert url == leetcode_client.GRAPHQL_URL
+        return _json_response(
+            200,
+            {
+                "data": {
+                    "activeDailyCodingChallengeQuestion": {
+                        "date": "2026-12-30",
+                        "link": "/problems/two-sum/",
+                        "question": {
+                            "questionId": "1",
+                            "questionFrontendId": "1",
+                            "title": "Two Sum",
+                            "titleSlug": "two-sum",
+                            "difficulty": "Easy",
+                            "isPaidOnly": False,
+                            "content": "<p>Find <b>two</b> numbers.</p>",
+                            "exampleTestcaseList": ["[2,7,11,15]\n9"],
+                            "codeSnippets": [
+                                {"lang": "C++", "langSlug": "cpp", "code": "class Solution {};"},
+                                {"lang": "Python3", "langSlug": "python3", "code": "class Solution:\n    pass"},
+                            ],
+                        },
+                    }
+                }
+            },
+            url=url,
+        )
+
+    monkeypatch.setattr(leetcode_client.httpx, "AsyncClient", _fake_async_client_cls(_handler))
+    res = await leetcode_client.fetch_daily_problem()
+    assert res["platform"] == "leetcode"
+    assert res["slug"] == "two-sum"
+    assert res["question_id"] == "1"
+    assert res["starter_code"] == "class Solution:\n    pass"
+    assert "Find" in res["statement"]
+
+
+@pytest.mark.anyio
+async def test_leetcode_fetch_records_fallback(monkeypatch):
+    ops = []
+
+    async def _handler(method, url, kwargs):
+        op = kwargs["json"]["operationName"]
+        ops.append(op)
+        if op == "questionOfToday":
+            return _json_response(200, {"data": {"activeDailyCodingChallengeQuestion": None}}, url=url)
+        if op == "dailyCodingQuestionRecords":
+            return _json_response(
+                200,
+                {
+                    "data": {
+                        "dailyCodingChallengeV2": {
+                            "challenges": [
+                                {
+                                    "date": "2026-12-29",
+                                    "link": "/problems/valid-parentheses/",
+                                    "question": {
+                                        "questionFrontendId": "20",
+                                        "title": "Valid Parentheses",
+                                        "titleSlug": "valid-parentheses",
+                                    },
+                                }
+                            ]
+                        }
+                    }
+                },
+                url=url,
+            )
+        return _json_response(
+            200,
+            {
+                "data": {
+                    "question": {
+                        "questionId": "20",
+                        "questionFrontendId": "20",
+                        "title": "Valid Parentheses",
+                        "titleSlug": "valid-parentheses",
+                        "difficulty": "Easy",
+                        "isPaidOnly": False,
+                        "content": "<p>Check brackets.</p>",
+                        "exampleTestcaseList": [],
+                        "codeSnippets": [
+                            {"lang": "Python", "langSlug": "python", "code": "class Solution(object):\n    pass"}
+                        ],
+                    }
+                }
+            },
+            url=url,
+        )
+
+    monkeypatch.setattr(leetcode_client.httpx, "AsyncClient", _fake_async_client_cls(_handler))
+    res = await leetcode_client.fetch_daily_problem()
+    assert ops == ["questionOfToday", "dailyCodingQuestionRecords", "questionData"]
+    assert res["slug"] == "valid-parentheses"
+    assert res["starter_code"] == "class Solution(object):\n    pass"
+
+
+@pytest.mark.anyio
+async def test_leetcode_submit_polling_403_and_non_json(monkeypatch):
+    async def _no_sleep(_):
+        return None
+
+    monkeypatch.setattr(leetcode_client.asyncio, "sleep", _no_sleep)
+
+    poll_count = 0
+
+    async def _accepted_handler(method, url, kwargs):
+        nonlocal poll_count
+        if method == "POST":
+            return _json_response(200, {"submission_id": 12345}, url=url)
+        poll_count += 1
+        if poll_count == 1:
+            return _json_response(200, {"state": "PENDING"}, url=url)
+        return _json_response(
+            200,
+            {
+                "state": "SUCCESS",
+                "status_msg": "Accepted",
+                "status_runtime": "35 ms",
+                "status_memory": "16.5 MB",
+            },
+            url=url,
+        )
+
+    monkeypatch.setattr(leetcode_client.httpx, "AsyncClient", _fake_async_client_cls(_accepted_handler))
+    ok_res = await leetcode_client.submit_solution(
+        slug="two-sum", question_id="1", code="pass", session="s", csrftoken="c", dry_run=False
+    )
+    assert ok_res["submitted"] is True
+    assert ok_res["status"] == "Accepted"
+    assert ok_res["submission_id"] == 12345
+    assert poll_count == 2
+
+    async def _forbidden_handler(method, url, kwargs):
+        return _text_response(403, "Forbidden", url=url)
+
+    monkeypatch.setattr(leetcode_client.httpx, "AsyncClient", _fake_async_client_cls(_forbidden_handler))
+    blocked_res = await leetcode_client.submit_solution(
+        slug="two-sum", question_id="1", code="pass", session="s", csrftoken="c", dry_run=False
+    )
+    assert blocked_res["status"] == "blocked_or_unauthorized"
+    assert blocked_res["http_status"] == 403
+    assert blocked_res["submitted"] is False
+
+    async def _challenge_handler(method, url, kwargs):
+        return _text_response(200, "<html>Just a moment...</html>", url=url)
+
+    monkeypatch.setattr(leetcode_client.httpx, "AsyncClient", _fake_async_client_cls(_challenge_handler))
+    non_json_res = await leetcode_client.submit_solution(
+        slug="two-sum", question_id="1", code="pass", session="s", csrftoken="c", dry_run=False
+    )
+    assert non_json_res["status"] == "unexpected_non_json_response"
+    assert non_json_res["submitted"] is False
+
+
+@pytest.mark.anyio
+async def test_gfg_fetch_next_data_and_practiceapi_fallback(monkeypatch):
+    next_payload = {
+        "props": {
+            "pageProps": {
+                "initialState": {
+                    "problemData": {
+                        "allData": {
+                            "probData": {
+                                "problem_name": "Bridge and Torch",
+                                "difficulty": "Medium",
+                                "problem_question": "<p>Cross the bridge.</p><script>bad()</script>",
+                                "extra": {
+                                    "initial_user_func": {
+                                        "python3": {"user_code": "class Solution:\n    def minTime(self, times): pass"}
+                                    }
+                                },
+                            },
+                            "metaData": {"problem_name": "Bridge and Torch"},
+                        }
+                    }
+                }
+            }
+        }
+    }
+    html_with_next = (
+        '<html><script id="__NEXT_DATA__">'
+        + json.dumps(next_payload).replace("</", r"<\/")
+        + "</script></html>"
+    )
+
+    async def _next_handler(method, url, kwargs):
+        if url == gfg_client.POTD_API_URL:
+            return _json_response(
+                200,
+                {
+                    "problem_url": "https://www.geeksforgeeks.org/problems/bridge-and-torch-problem/1",
+                    "problem_name": "Bridge and Torch",
+                    "difficulty": "Medium",
+                },
+                url=url,
+            )
+        return _text_response(200, html_with_next, url=url)
+
+    monkeypatch.setattr(gfg_client.httpx, "AsyncClient", _fake_async_client_cls(_next_handler))
+    res = await gfg_client.fetch_daily_problem()
+    assert res["slug"] == "bridge-and-torch-problem"
+    assert res["title"] == "Bridge and Torch"
+    assert "def minTime" in res["starter_code"]
+    assert "bad()" not in res["statement"]
+
+    called_urls = []
+
+    async def _fallback_handler(method, url, kwargs):
+        called_urls.append(url)
+        if url == gfg_client.POTD_API_URL:
+            return _text_response(500, "down", url=url)
+        if url == gfg_client.POTD_URL:
+            return _text_response(
+                200,
+                '<a href="https://www.geeksforgeeks.org/problems/sample-gfg/1">Solve</a>',
+                url=url,
+            )
+        if url == "https://www.geeksforgeeks.org/problems/sample-gfg/1":
+            return _text_response(200, "<html><body>Empty shell</body></html>", url=url)
+        if url == gfg_client.PROBLEM_API_URL.format(slug="sample-gfg"):
+            return _json_response(
+                200,
+                {
+                    "results": {
+                        "problem_name": "Sample GFG",
+                        "difficulty": "Easy",
+                        "problem_question": "<p>Compute answer.</p>",
+                    }
+                },
+                url=url,
+            )
+        return _json_response(
+            200,
+            {
+                "results": {
+                    "extra": {"initial_user_func": {"python3": {"user_code": "def solve(n): pass"}}}
+                }
+            },
+            url=url,
+        )
+
+    monkeypatch.setattr(gfg_client.httpx, "AsyncClient", _fake_async_client_cls(_fallback_handler))
+    fb = await gfg_client.fetch_daily_problem()
+    assert gfg_client.PROBLEM_API_URL.format(slug="sample-gfg") in called_urls
+    assert gfg_client.METAINFO_URL.format(slug="sample-gfg") in called_urls
+    assert fb["slug"] == "sample-gfg"
+    assert fb["starter_code"] == "def solve(n): pass"
+
+
+@pytest.mark.anyio
+async def test_gfg_and_tuf_submit_missing_creds_and_not_implemented():
+    assert (await gfg_client.submit_solution("s", "pass", cookie="", dry_run=False))["status"] == "missing_credentials"
+    assert (await gfg_client.submit_solution("s", "pass", cookie="c=1", dry_run=False))["status"] == "not_implemented"
+    assert (await tuf_client.submit_solution("s", "pass", cookie="", token="", dry_run=False))[
+        "status"
+    ] == "missing_credentials"
+    assert (await tuf_client.submit_solution("s", "pass", token="tok", dry_run=False))["status"] == "not_implemented"
+
+
+@pytest.mark.anyio
+async def test_tuf_fetch_daily_problem(monkeypatch):
+    listing_html = '<a href="/practice/dsa/group-words-by-anagrams">Solve</a>'
+    prob_html = (
+        "<html><body><main>"
+        "<h1>Group Words by Anagrams</h1>"
+        "<p>Companies</p>"
+        "<p>Still unsure what the problem is asking?</p>"
+        "<p>Promo text</p>"
+        "<p>Explain problem</p>"
+        "<p>Group all anagrams together.</p>"
+        "<p>Fun Facts</p>"
+        "<p>Trivia ignored.</p>"
+        "</main>"
+        r'<script>self.__next_f.push([1,"{\"starterCodeByLanguage\":{\"python\":\"class Solution:\\n    def groupAnagrams(self, strs):\\n        pass\"}}"])</script>'
+        "</body></html>"
+    )
+
+    async def _handler(method, url, kwargs):
+        if url == tuf_client.POTD_URL:
+            return _text_response(200, listing_html, url=url)
+        return _text_response(200, prob_html, url=url)
+
+    monkeypatch.setattr(tuf_client.httpx, "AsyncClient", _fake_async_client_cls(_handler))
+    res = await tuf_client.fetch_daily_problem()
+    assert res["platform"] == "tuf"
+    assert res["slug"] == "group-words-by-anagrams"
+    assert res["title"] == "Group Words by Anagrams"
+    assert "Group all anagrams together." in res["statement"]
+    assert "Promo text" not in res["statement"]
+    assert "Trivia ignored." not in res["statement"]
+    assert "def groupAnagrams(self, strs):" in res["starter_code"]
+
+
+def test_get_potd_routes(monkeypatch):
+    async def _ok_fetch(timeout: float = 30.0):
+        return {"platform": "leetcode", "slug": "two-sum", "title": "Two Sum"}
+
+    async def _fail_fetch(timeout: float = 30.0):
+        raise RuntimeError("upstream down")
+
+    client = TestClient(app)
+
+    monkeypatch.setattr(leetcode_client, "fetch_daily_problem", _ok_fetch)
+    ok = client.get("/potd/leetcode")
+    assert ok.status_code == 200
+    assert ok.json()["slug"] == "two-sum"
+
+    assert client.get("/potd/unknown").status_code == 422
+
+    monkeypatch.setattr(gfg_client, "fetch_daily_problem", _fail_fetch)
+    err = client.get("/potd/gfg")
+    assert err.status_code == 502
+    assert "upstream down" in err.json()["detail"]
+
+
+@pytest.mark.anyio
+async def test_run_returns_409_when_locked(monkeypatch):
+    monkeypatch.setenv("AGENT_SECRET", "top-secret")
+    await _run_lock.acquire()
+    try:
+        client = TestClient(app)
+        resp = client.post("/run", json={"platforms": ["leetcode"]}, headers={"X-Agent-Secret": "top-secret"})
+        assert resp.status_code == 409
+    finally:
+        _run_lock.release()
