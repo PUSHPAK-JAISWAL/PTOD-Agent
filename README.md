@@ -51,6 +51,14 @@ If you upgrade to Groq's Developer Tier (`1K RPM`, `250K TPM`), you can raise `L
 - **Never commit `.env`** — both `.gitignore` and `.dockerignore` exclude `.env` and `.env.*` (keeping only `.env.example`).
 - If an API key is ever pasted into chat, logs, or commits, **revoke and rotate it immediately** in the Groq Console and update your Render environment variables.
 
+## Live Submissions, Session Tokens & Expiry
+
+- **Why `POST /run` does not submit by default:** `DRY_RUN=true` is enabled, session cookies are empty in `.env`, and GeeksforGeeks/takeUforward private submission endpoints remain stubs until verified.
+- **Enable live LeetCode submission:** copy your own `LEETCODE_SESSION` and `csrftoken` values from browser DevTools (`Application -> Cookies -> https://leetcode.com`) into local `.env` (never commit) and Render environment variables, then set `DRY_RUN=false`.
+- **When tokens expire or change:** the service stays **healthy** (`GET /health` still returns `200 OK`); only that platform returns `auth_expired` with an `action_required` message while the other platforms keep running.
+- **Automatic alerts:** set `NOTIFY_WEBHOOK_URL` (Discord or any compatible JSON webhook) to receive daily run summaries and immediate `auth_expired` / failure alerts.
+- **Refresh expired tokens:** update the env var in Render (triggers an automatic restart) and in your local `.env`.
+
 ## Tests & Lint
 
 ```powershell

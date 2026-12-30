@@ -17,6 +17,7 @@ from ptod_agent.runtime import (
     compact_text,
     dry_run_override,
     extract_python_code,
+    send_notification,
 )
 
 
@@ -595,14 +596,57 @@ async def test_leetcode_submit_polling_403_and_non_json(monkeypatch):
     blocked_res = await leetcode_client.submit_solution(
         slug="two-sum", question_id="1", code="pass", session="s", csrftoken="c", dry_run=False
     )
-    assert blocked_res["status"] == "blocked_or_unauthorized"
+    assert blocked_res["status"] == "auth_expired"
     assert blocked_res["http_status"] == 403
+    assert "action_required" in blocked_res
     assert blocked_res["submitted"] is False
 
+    async def _unauth_handler(method, url, kwargs):
+        return _text_response(401, "Unauthorized", url=url)
+
+    monkeypatch.setattr(leetcode_client.httpx, "AsyncClient", _fake_async_client_cls(_unauth_handler))
+    unauth_res = await leetcode_client.submit_solution(
+        slug="two-sum", question_id="1", code="pass", session="s", csrftoken="c", dry_run=False
+    )
+    assert unauth_res["status"] == "auth_expired"
+    assert unauth_res["http_status"] == 401
+    assert "action_required" in unauth_res
+    assert unauth_res["submitted"] is False
+
+    poll_403_count = 0
+
+    async def _poll_403_handler(method, url, kwargs):
+        nonlocal poll_403_count
+        if method == "POST":
+            return _json_response(200, {"submission_id": 999}, url=url)
+        poll_403_count += 1
+        return _text_response(403, "Expired", url=url)
+
+    monkeypatch.setattr(leetcode_client.httpx, "AsyncClient", _fake_async_client_cls(_poll_403_handler))
+    poll_expired = await leetcode_client.submit_solution(
+        slug="two-sum", question_id="1", code="pass", session="s", csrftoken="c", dry_run=False
+    )
+    assert poll_403_count == 1
+    assert poll_expired["status"] == "auth_expired"
+    assert poll_expired["http_status"] == 403
+    assert "action_required" in poll_expired
+    assert poll_expired["submitted"] is False
+
     async def _challenge_handler(method, url, kwargs):
-        return _text_response(200, "<html>Just a moment...</html>", url=url)
+        return _text_response(200, "<html>Just a moment... cf-chl-bypass</html>", url=url)
 
     monkeypatch.setattr(leetcode_client.httpx, "AsyncClient", _fake_async_client_cls(_challenge_handler))
+    challenge_res = await leetcode_client.submit_solution(
+        slug="two-sum", question_id="1", code="pass", session="s", csrftoken="c", dry_run=False
+    )
+    assert challenge_res["status"] == "blocked_by_challenge"
+    assert "action_required" in challenge_res
+    assert challenge_res["submitted"] is False
+
+    async def _plain_html_handler(method, url, kwargs):
+        return _text_response(200, "<html>Unexpected gateway page</html>", url=url)
+
+    monkeypatch.setattr(leetcode_client.httpx, "AsyncClient", _fake_async_client_cls(_plain_html_handler))
     non_json_res = await leetcode_client.submit_solution(
         slug="two-sum", question_id="1", code="pass", session="s", csrftoken="c", dry_run=False
     )
@@ -781,3 +825,91 @@ async def test_run_returns_409_when_locked(monkeypatch):
         assert resp.status_code == 409
     finally:
         _run_lock.release()
+
+
+@pytest.mark.anyio
+async def test_agent_passes_question_id_when_live(monkeypatch):
+    captured = {}
+
+    async def _lc_fetch(timeout: float = 30.0):
+        return {
+            "platform": "leetcode",
+            "title": "Two Sum",
+            "slug": "two-sum",
+            "question_id": "42",
+            "starter_code": "class Solution:\n    pass",
+            "statement": "Find indices.",
+        }
+
+    async def _fake_submit(**kwargs):
+        captured.update(kwargs)
+        assert kwargs["dry_run"] is False
+        return {"platform": "leetcode", "slug": kwargs["slug"], "status": "Accepted", "submitted": True}
+
+    class _FakeLLM:
+        async def ainvoke(self, messages):
+            return SimpleNamespace(content="class Solution:\n    def solve(self):\n        return 1")
+
+    settings = Settings(
+        groq_api_key="dummy-key",
+        leetcode_session="fake-sess",
+        leetcode_csrftoken="fake-csrf",
+        dry_run=False,
+    )
+    monkeypatch.setattr(leetcode_client, "fetch_daily_problem", _lc_fetch)
+    monkeypatch.setattr(leetcode_client, "submit_solution", _fake_submit)
+    monkeypatch.setattr(agent, "build_llm", lambda s: _FakeLLM())
+    monkeypatch.setattr("ptod_agent.tools.leetcode.get_settings", lambda: settings)
+
+    token = dry_run_override.set(False)
+    try:
+        result = await agent.run_potd_agent_async(settings, ["leetcode"])
+    finally:
+        dry_run_override.reset(token)
+
+    assert captured["question_id"] == "42"
+    assert captured["slug"] == "two-sum"
+    assert captured["session"] == "fake-sess"
+    assert captured["csrftoken"] == "fake-csrf"
+    assert result["results"][0]["status"] == "Accepted"
+
+
+@pytest.mark.anyio
+async def test_send_notification_summary_empty_and_error(monkeypatch):
+    posted = []
+
+    async def _ok_handler(method, url, kwargs):
+        posted.append((url, kwargs["json"]))
+        return _text_response(204, "", url=url)
+
+    monkeypatch.setattr("ptod_agent.runtime.httpx.AsyncClient", _fake_async_client_cls(_ok_handler))
+
+    assert await send_notification("", [{"platform": "leetcode", "status": "dry_run"}], dry_run=True) is False
+    assert posted == []
+
+    results = [
+        {
+            "platform": "leetcode",
+            "slug": "two-sum",
+            "status": "auth_expired",
+            "submit": {
+                "action_required": "Refresh LEETCODE_SESSION and LEETCODE_CSRFTOKEN",
+                "code": "SECRET_GENERATED_CODE_SHOULD_NOT_LEAK",
+            },
+        },
+        {"platform": "gfg", "slug": "bridge", "status": "dry_run", "submit": {"code": "ALSO_HIDDEN"}},
+    ]
+    assert await send_notification("https://hooks.example.test/abc", results, dry_run=False) is True
+    assert len(posted) == 1
+    content = posted[0][1]["content"]
+    assert "[ALERT]" in content
+    assert "auth_expired" in content
+    assert "Refresh LEETCODE_SESSION" in content
+    assert "SECRET_GENERATED_CODE_SHOULD_NOT_LEAK" not in content
+    assert "ALSO_HIDDEN" not in content
+
+    async def _fail_handler(method, url, kwargs):
+        raise httpx.ConnectError("network down")
+
+    monkeypatch.setattr("ptod_agent.runtime.httpx.AsyncClient", _fake_async_client_cls(_fail_handler))
+    assert await send_notification("https://hooks.example.test/abc", results, dry_run=False) is False

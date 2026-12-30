@@ -19,6 +19,7 @@ class Settings(BaseSettings):
 
     http_timeout_seconds: float = 30.0
     max_agent_steps: int = 12
+    notify_webhook_url: str = ""
 
     llm_max_concurrency: int = 2
     llm_reasoning_effort: str = "low"

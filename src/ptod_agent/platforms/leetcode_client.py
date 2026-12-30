@@ -160,6 +160,15 @@ async def fetch_daily_problem(timeout: float = 30.0) -> dict:
         return _format_problem(target.get("date", today.isoformat()), target.get("link", ""), q)
 
 
+CHALLENGE_MARKERS = ("just a moment", "cf-chl", "turnstile")
+AUTH_REFRESH_MSG = "Refresh LEETCODE_SESSION and LEETCODE_CSRFTOKEN"
+
+
+def _is_challenge_html(body: str) -> bool:
+    low = (body or "").lower()
+    return any(marker in low for marker in CHALLENGE_MARKERS)
+
+
 async def submit_solution(
     slug: str,
     question_id: str,
@@ -176,6 +185,7 @@ async def submit_solution(
             "platform": "leetcode",
             "slug": slug,
             "status": "missing_credentials",
+            "action_required": "Set LEETCODE_SESSION and LEETCODE_CSRFTOKEN",
             "submitted": False,
             "code": code,
         }
@@ -190,13 +200,26 @@ async def submit_solution(
             return {
                 "platform": "leetcode",
                 "slug": slug,
-                "status": "blocked_or_unauthorized",
+                "status": "auth_expired",
+                "action_required": AUTH_REFRESH_MSG,
                 "http_status": resp.status_code,
                 "submitted": False,
             }
         try:
             body = resp.json()
         except json.JSONDecodeError:
+            if _is_challenge_html(resp.text):
+                return {
+                    "platform": "leetcode",
+                    "slug": slug,
+                    "status": "blocked_by_challenge",
+                    "action_required": (
+                        "LeetCode returned a Cloudflare challenge; verify cookies or refresh "
+                        "LEETCODE_SESSION and LEETCODE_CSRFTOKEN"
+                    ),
+                    "http_status": resp.status_code,
+                    "submitted": False,
+                }
             return {
                 "platform": "leetcode",
                 "slug": slug,
@@ -220,6 +243,15 @@ async def submit_solution(
         for _ in range(15):
             await asyncio.sleep(1.5)
             check_resp = await client.get(check_url, headers=headers)
+            if check_resp.status_code in (401, 403):
+                return {
+                    "platform": "leetcode",
+                    "slug": slug,
+                    "status": "auth_expired",
+                    "action_required": AUTH_REFRESH_MSG,
+                    "http_status": check_resp.status_code,
+                    "submitted": False,
+                }
             if check_resp.status_code != 200:
                 continue
             result = check_resp.json()

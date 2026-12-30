@@ -129,11 +129,21 @@ async def submit_solution(
     if dry_run:
         return {"platform": "tuf", "slug": slug, "status": "dry_run", "submitted": False, "code": code}
     if not cookie and not token:
-        return {"platform": "tuf", "slug": slug, "status": "missing_credentials", "submitted": False, "code": code}
+        return {
+            "platform": "tuf",
+            "slug": slug,
+            "status": "missing_credentials",
+            "action_required": "Set TUF_COOKIE or TUF_TOKEN (note: TUF private submission endpoint is not yet wired)",
+            "submitted": False,
+            "code": code,
+        }
     return {
         "platform": "tuf",
         "slug": slug,
         "status": "not_implemented",
+        "action_required": (
+            "TUF private submission endpoint is not yet wired; keep DRY_RUN=true or wire a verified endpoint"
+        ),
         "submitted": False,
         "reason": "TUF submission endpoint is not publicly documented; wire verified session endpoint when ready.",
         "code": code,

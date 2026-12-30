@@ -184,11 +184,21 @@ async def submit_solution(slug: str, code: str, cookie: str = "", dry_run: bool 
     if dry_run:
         return {"platform": "gfg", "slug": slug, "status": "dry_run", "submitted": False, "code": code}
     if not cookie:
-        return {"platform": "gfg", "slug": slug, "status": "missing_credentials", "submitted": False, "code": code}
+        return {
+            "platform": "gfg",
+            "slug": slug,
+            "status": "missing_credentials",
+            "action_required": "Set GFG_COOKIE (note: GFG private submission endpoint is not yet wired)",
+            "submitted": False,
+            "code": code,
+        }
     return {
         "platform": "gfg",
         "slug": slug,
         "status": "not_implemented",
+        "action_required": (
+            "GFG private submission endpoint is not yet wired; keep DRY_RUN=true or wire a verified endpoint"
+        ),
         "submitted": False,
         "reason": "GFG has no public submission API; wire verified session endpoint when ready.",
         "code": code,

@@ -8,7 +8,7 @@ from pydantic import BaseModel, Field
 
 from ptod_agent.config import get_settings
 from ptod_agent.platforms import gfg_client, leetcode_client, tuf_client
-from ptod_agent.runtime import dry_run_override
+from ptod_agent.runtime import dry_run_override, send_notification
 
 PlatformName = Literal["leetcode", "gfg", "tuf"]
 
@@ -67,6 +67,9 @@ async def run_agent(
         finally:
             dry_run_override.reset(token)
         elapsed_ms = int((time.perf_counter() - started) * 1000)
+
+    if settings.notify_webhook_url:
+        await send_notification(settings.notify_webhook_url, result["results"], dry_run)
 
     return {
         "dry_run": dry_run,

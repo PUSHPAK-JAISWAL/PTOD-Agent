@@ -2,11 +2,13 @@ import ast
 import re
 from contextvars import ContextVar
 
+import httpx
 from bs4 import BeautifulSoup
 
 dry_run_override: ContextVar[bool | None] = ContextVar("dry_run_override", default=None)
 
 FENCED_CODE_RE = re.compile(r"```([a-zA-Z0-9_+-]*)[ \t]*\r?\n(.*?)```", re.DOTALL)
+ALERT_STATUSES = {"auth_expired", "blocked_by_challenge", "missing_credentials", "syntax_error", "error"}
 
 BROWSER_HEADERS = {
     "User-Agent": (
@@ -67,3 +69,40 @@ def check_python_syntax(code: str) -> tuple[bool, str]:
 def effective_dry_run(default_value: bool) -> bool:
     override = dry_run_override.get()
     return default_value if override is None else override
+
+
+async def send_notification(webhook_url: str, results: list[dict], dry_run: bool) -> bool:
+    url = (webhook_url or "").strip()
+    if not url:
+        return False
+
+    has_alert = any(str(item.get("status") or "") in ALERT_STATUSES for item in results)
+    mode = "dry_run" if dry_run else "live"
+    prefix = "[ALERT] " if has_alert else ""
+    lines = [f"{prefix}PTOD-Agent run ({mode}): {len(results)} platform(s)"]
+
+    for item in results:
+        platform = str(item.get("platform") or "unknown")
+        slug = str(item.get("slug") or item.get("title") or "-")
+        status = str(item.get("status") or "unknown")
+        line = f"- {platform} ({slug}): {status}"
+        if status in ALERT_STATUSES:
+            submit = item.get("submit") if isinstance(item.get("submit"), dict) else {}
+            detail = (
+                item.get("action_required")
+                or submit.get("action_required")
+                or item.get("syntax_error")
+                or item.get("error")
+                or ""
+            )
+            if detail:
+                line += f" | {compact_text(str(detail), 180)}"
+        lines.append(line)
+
+    content = "\n".join(lines)[:1900]
+    try:
+        async with httpx.AsyncClient(timeout=10.0) as client:
+            resp = await client.post(url, json={"content": content})
+            return 200 <= resp.status_code < 300
+    except Exception:  # noqa: BLE001
+        return False
