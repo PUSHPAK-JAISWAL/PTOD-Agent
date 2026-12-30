@@ -1,0 +1,94 @@
+# PTOD-Agent
+
+Experimental FastAPI + LangChain agent (`openai/gpt-oss-120b` via Groq) for fetching and processing daily POTD questions from **LeetCode**, **GeeksforGeeks**, and **takeUforward**, triggered daily at a random time between **12:00 AM IST and 12:00 PM IST** by a **Cloudflare Worker**.
+
+## Structure
+
+- `src/ptod_agent/` — FastAPI server, parallel per-platform async workers, and platform clients/tools.
+- `worker/` — Cloudflare Worker cron scheduler (uses KV to pick one random IST timestamp daily, wakes Render `/health`, then triggers `POST /run`).
+- `Dockerfile` — Multi-stage `python:3.12-slim` image built with `uv` and compiled bytecode for fast container boot.
+- `.github/workflows/docker-publish.yml` — Builds and pushes the image to Docker Hub.
+
+## Architecture & Groq Rate-Limit Tuning
+
+`POST /run` uses a **parallel per-platform async worker pipeline** designed around **Groq `openai/gpt-oss-120b` Free Tier limits** (`10 RPM`, `100 RPD`, `8,000 TPM`, `200,000 TPD`):
+
+1. **Parallel HTTP fetch (`asyncio.gather`)** — Fetches today's POTD from requested platforms concurrently (`0` LLM tokens).
+2. **Compact isolated prompts** — Trims each statement to `PROMPT_MAX_STATEMENT_CHARS` (default `1800`) and sends one focused, single-turn prompt per platform (`3` total LLM requests instead of a multi-turn tool loop, zero cross-platform context bloat).
+3. **Bounded LLM concurrency (`asyncio.Semaphore`)** — Limits concurrent Groq calls to `LLM_MAX_CONCURRENCY` (default `2`) to stay safely under `8K TPM`, with `429` retry/backoff handling (honoring `retry-after` when returned).
+4. **Model tuning for `openai/gpt-oss-120b`**:
+   - `LLM_REASONING_EFFORT=low` (supported: `low`, `medium`, `high`) to cut latency and reasoning token burn.
+   - `include_reasoning=false` via `model_kwargs` (`reasoning_format` is **not** supported on `gpt-oss-120b` and returns `400`).
+   - `LLM_MAX_COMPLETION_TOKENS=1600` (preferred over deprecated `max_tokens`).
+5. **Safe submission tools** — Strips markdown code fences and invokes each platform's `@tool` submit handler (`DRY_RUN=true` by default).
+
+If you upgrade to Groq's Developer Tier (`1K RPM`, `250K TPM`), you can raise `LLM_MAX_CONCURRENCY=3`.
+
+## Local Setup
+
+1. Install dependencies (Python 3.12 via `uv`):
+   ```powershell
+   uv sync
+   ```
+2. Copy `.env.example` to `.env` and fill in `GROQ_API_KEY` and `AGENT_SECRET`.
+3. Run the FastAPI server:
+   - **Local dev (auto-reload, `127.0.0.1:8000`)**:
+     ```powershell
+     uv run fastapi dev src/ptod_agent/main.py
+     ```
+   - **Production CLI (`0.0.0.0:10000`, no reload)**:
+     ```powershell
+     uv run fastapi run src/ptod_agent/main.py --port 10000
+     ```
+   - **Docker (`Dockerfile`)**: Uses `uvicorn ptod_agent.main:app --host 0.0.0.0 --port ${PORT:-10000} --no-access-log` directly for slightly faster cold-start than the `fastapi` CLI wrapper.
+4. Test endpoints:
+   - `GET /health`
+   - `GET /potd/leetcode`, `GET /potd/gfg`, `GET /potd/tuf`
+   - `POST /run` with header `X-Agent-Secret: <AGENT_SECRET>` (`DRY_RUN=true` by default)
+
+## Security Note
+
+- **Never commit `.env`** — both `.gitignore` and `.dockerignore` exclude `.env` and `.env.*` (keeping only `.env.example`).
+- If an API key is ever pasted into chat, logs, or commits, **revoke and rotate it immediately** in the Groq Console and update your Render environment variables.
+
+## Tests & Lint
+
+```powershell
+uv run ruff check src tests
+uv run pytest
+node --check worker/src/index.js
+```
+
+## GitHub Actions & Docker Hub
+
+Add these repository secrets in GitHub:
+- `DOCKERHUB_USERNAME`
+- `DOCKERHUB_TOKEN`
+
+Pushes to `main` publish `<DOCKERHUB_USERNAME>/ptod-agent:latest` and `<DOCKERHUB_USERNAME>/ptod-agent:<sha>`.
+
+## Render Deployment
+
+Create a Web Service from your Docker Hub image and configure environment variables from `.env.example`.
+
+- Health check path: `/health`
+- Keep `DRY_RUN=true` until you verify outputs and add your own session credentials.
+- Note: LeetCode and GeeksforGeeks enforce anti-bot/CAPTCHA checks on login; do not automate login.
+
+## Cloudflare Worker Setup
+
+```powershell
+cd worker
+npx wrangler kv namespace create POTD_KV
+```
+
+Update `id` and `RENDER_URL` in `worker/wrangler.toml`, then set the secret and deploy:
+
+```powershell
+npx wrangler secret put AGENT_SECRET
+npx wrangler deploy
+```
+
+Manual checks:
+- `GET <worker-url>/status`
+- `POST <worker-url>/trigger` with header `X-Agent-Secret: <AGENT_SECRET>`

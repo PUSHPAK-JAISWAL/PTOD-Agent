@@ -1,0 +1,32 @@
+[project]
+name = "ptod-agent"
+version = "0.1.0"
+description = "FastAPI + LangChain POTD agent for LeetCode, GeeksforGeeks, and takeUforward"
+readme = "README.md"
+authors = [
+    { name = "Pushpak Jaiswal", email = "149317014+PUSHPAK-JAISWAL@users.noreply.github.com" }
+]
+requires-python = ">=3.12"
+dependencies = [
+    "beautifulsoup4>=4.15.0",
+    "fastapi>=0.170.6",
+    "httpx>=0.29.0",
+    "langchain>=1.7.1",
+    "langchain-groq>=1.2.1",
+    "pydantic-settings>=2.16.4",
+    "python-dotenv>=1.2.5",
+    "uvicorn[standard]>=0.58.0",
+]
+
+[project.scripts]
+ptod-agent = "ptod_agent:main"
+
+[build-system]
+requires = ["uv_build>=0.14.0,<0.15.0"]
+build-backend = "uv_build"
+
+[dependency-groups]
+dev = [
+    "pytest>=9.2.0",
+    "ruff>=0.17.8",
+]

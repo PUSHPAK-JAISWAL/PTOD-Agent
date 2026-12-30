@@ -1,0 +1,13 @@
+name = "ptod-agent-scheduler"
+main = "src/index.js"
+compatibility_date = "2025-01-01"
+
+[triggers]
+crons = ["*/15 0-6,18-23 * * *"]
+
+[[kv_namespaces]]
+binding = "POTD_KV"
+id = "REPLACE_WITH_YOUR_KV_NAMESPACE_ID"
+
+[vars]
+RENDER_URL = "https://your-ptod-agent.onrender.com"
