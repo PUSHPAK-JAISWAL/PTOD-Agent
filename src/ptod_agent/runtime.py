@@ -10,6 +10,7 @@ dry_run_override: ContextVar[bool | None] = ContextVar("dry_run_override", defau
 FENCED_CODE_RE = re.compile(r"```([a-zA-Z0-9_+-]*)[ \t]*\r?\n(.*?)```", re.DOTALL)
 ALERT_STATUSES = {"auth_expired", "blocked_by_challenge", "missing_credentials", "syntax_error", "error"}
 REFRESH_TOKENS_HINT = "Update tokens: uv run python scripts/update_tokens.py --sync-render"
+VALID_REASONING_EFFORTS = ("low", "medium", "high")
 
 BROWSER_HEADERS = {
     "User-Agent": (
@@ -65,6 +66,17 @@ def check_python_syntax(code: str) -> tuple[bool, str]:
         detail = f"line {exc.lineno}: {exc.msg}" if exc.lineno else str(exc.msg)
         return False, detail
     return True, ""
+
+
+def parse_effort_ladder(raw: str) -> tuple[str, ...]:
+    if not raw:
+        return VALID_REASONING_EFFORTS
+    seen: list[str] = []
+    for part in raw.split(","):
+        effort = part.strip().lower()
+        if effort in VALID_REASONING_EFFORTS and effort not in seen:
+            seen.append(effort)
+    return tuple(seen) if seen else VALID_REASONING_EFFORTS
 
 
 def effective_dry_run(default_value: bool) -> bool:

@@ -17,10 +17,10 @@ Experimental FastAPI + LangChain agent (`openai/gpt-oss-120b` via Groq) for fetc
 2. **Compact isolated prompts** — Trims each statement to `PROMPT_MAX_STATEMENT_CHARS` (default `1800`) and sends one focused, single-turn prompt per platform (`3` total LLM requests instead of a multi-turn tool loop, zero cross-platform context bloat).
 3. **Bounded LLM concurrency (`asyncio.Semaphore`)** — Limits concurrent Groq calls to `LLM_MAX_CONCURRENCY` (default `2`) to stay safely under `8K TPM`, with `429` retry/backoff handling (honoring `retry-after` when returned).
 4. **Model tuning for `openai/gpt-oss-120b`**:
-   - `LLM_REASONING_EFFORT=low` (supported: `low`, `medium`, `high`) to cut latency and reasoning token burn.
+   - `LLM_EFFORT_LADDER=low,medium,high` (supported: `low`, `medium`, `high`; default start `LLM_REASONING_EFFORT=low`) to minimize latency and reasoning token burn on easy problems while escalating only when needed.
    - `include_reasoning=false` via `model_kwargs` (`reasoning_format` is **not** supported on `gpt-oss-120b` and returns `400`).
-   - `LLM_MAX_COMPLETION_TOKENS=1600` (preferred over deprecated `max_tokens`).
-5. **Safe submission tools** — Strips markdown code fences and invokes each platform's `@tool` submit handler (`DRY_RUN=true` by default).
+   - `LLM_MAX_COMPLETION_TOKENS=2000` (preferred over deprecated `max_tokens`) so `medium`/`high` reasoning + code fits cleanly.
+5. **Multi-step LangChain tool pipeline** — Each platform runs `get_*_potd` -> `validate_python_code` (AST syntax check) -> `run_python_smoke_test` (isolated subprocess with `LOCAL_TEST_TIMEOUT_SECONDS=2.0` and empty env) -> `submit_*_potd` (`DRY_RUN=true` by default). On syntax, smoke-test, or judge failures (e.g., Time Limit Exceeded / Wrong Answer), the worker escalates `reasoning_effort` (`low` -> `medium` -> `high`) with compact verdict/code feedback. Non-retryable statuses (`auth_expired`, `blocked_by_challenge`, `missing_credentials`, etc.) stop immediately with zero wasted tokens.
 
 If you upgrade to Groq's Developer Tier (`1K RPM`, `250K TPM`), you can raise `LLM_MAX_CONCURRENCY=3`.
 
@@ -53,7 +53,7 @@ If you upgrade to Groq's Developer Tier (`1K RPM`, `250K TPM`), you can raise `L
 
 ## Live Submissions, Session Tokens & Expiry
 
-- **Why `POST /run` does not submit by default:** `DRY_RUN=true` is enabled, session cookies are empty in `.env`, and GeeksforGeeks/takeUforward private submission endpoints remain stubs until verified.
+- **Why `POST /run` does not submit by default:** `DRY_RUN=true` is enabled as a safe default until you configure your session cookies and opt into live submissions (`DRY_RUN=false`). All three platforms (**LeetCode**, **GeeksforGeeks**, and **takeUforward**) now have submit and poll clients implemented.
 - **Enable live LeetCode submission:** copy your own `LEETCODE_SESSION` and `csrftoken` values from browser DevTools (`Application -> Cookies -> https://leetcode.com`) into local `.env` (never commit) and Render environment variables, then set `DRY_RUN=false`.
 - **When tokens expire or change:** the service stays **healthy** (`GET /health` still returns `200 OK`); only that platform returns `auth_expired` with an `action_required` message while the other platforms keep running.
 - **Automatic alerts:** set `NOTIFY_WEBHOOK_URL` (Discord or any compatible JSON webhook) to receive daily run summaries and immediate `auth_expired` / failure alerts.
@@ -80,13 +80,31 @@ uv sync --group capture
 uv run playwright install chromium
 ```
 
-Run the capture helper:
+Run the capture helper attached to your **already-open normal Chrome** (fast, already logged in, avoids fresh-automation warnings; requires `chrome://inspect/#remote-debugging` ON):
+
+```powershell
+uv run python scripts/capture_session.py --attach
+```
+
+Or launch a separate Chrome window (one platform at a time, skipping non-JSON response bodies):
 
 ```powershell
 uv run python scripts/capture_session.py
 ```
 
-Optional flags: `--platforms gfg,tuf`, `--sync-render`, `--deploy`, `--user-data-dir .capture/browser_profile`.
+Optional flags: `--platforms gfg,tuf`, `--attach`, `--cdp-url http://127.0.0.1:9222`, `--channel chromium`, `--all-tabs`, `--sync-render`, `--deploy`, `--user-data-dir .capture/browser_profile`.
+
+#### Fast Zero-Browser Capture (Recommended — 5 Seconds)
+
+If launching a browser via Playwright feels slow, use your normal fast Chrome instead:
+1. Open DevTools (`F12`) → **Network → Fetch/XHR**.
+2. Click **Submit** on LeetCode, GFG, or TUF.
+3. Right-click that `POST` request → **Copy → Copy as cURL (bash)**.
+4. Run:
+   ```powershell
+   uv run python scripts/import_curl.py --clipboard
+   ```
+   Add `--sync-render` (and `--deploy`) to update Render directly.
 
 - **Tokens:** saved directly to gitignored `.env` (values are never printed).
 - **API schema:** a redacted summary containing only header names and JSON key shapes (zero values) is saved to gitignored `.capture/summary.json`. Share `.capture/summary.json` to wire GFG and TUF submit endpoints cleanly.

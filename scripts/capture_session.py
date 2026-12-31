@@ -30,6 +30,7 @@ IGNORED_HOST_SUBSTRINGS = (
     "turnstile",
     "googletagmanager",
     "pixel",
+    "a.takeuforward.org",
 )
 IGNORED_PATH_MARKERS = ("recaptcha", "turnstile", "/pixel", "fbevents")
 GET_PATH_KEYWORDS = ("submit", "submission", "check", "result", "auth/me", "metainfo")
@@ -158,12 +159,47 @@ def _extract_named_cookie(cookies: list[dict], domain_suffix: str, target_name: 
     return ""
 
 
+def discover_chrome_cdp_url(active_port_path: Path | None = None) -> str | None:
+    candidates = [active_port_path] if active_port_path else []
+    if not candidates:
+        local_app_data = os.getenv("LOCALAPPDATA")
+        if local_app_data:
+            candidates.append(Path(local_app_data) / "Google" / "Chrome" / "User Data" / "DevToolsActivePort")
+        home = Path.home()
+        candidates.extend(
+            [
+                home / "Library" / "Application Support" / "Google" / "Chrome" / "DevToolsActivePort",
+                home / ".config" / "google-chrome" / "DevToolsActivePort",
+            ]
+        )
+
+    for candidate in candidates:
+        if not candidate or not candidate.is_file():
+            continue
+        lines = [line.strip() for line in candidate.read_text(encoding="utf-8").splitlines() if line.strip()]
+        if len(lines) >= 2 and lines[0].isdigit():
+            path = lines[1] if lines[1].startswith("/") else f"/{lines[1]}"
+            return f"ws://127.0.0.1:{lines[0]}{path}"
+    return None
+
+
+def _safe_goto(page, url: str, timeout_ms: int = 60000) -> None:
+    try:
+        page.goto(url, wait_until="commit", timeout=timeout_ms)
+    except Exception as exc:  # noqa: BLE001
+        print(f"Navigation warning for {url}: {exc.__class__.__name__} (finish loading in browser if needed).")
+
+
 def capture_sessions(
     platforms: list[str],
     env_path: Path,
     summary_path: Path,
     headless: bool = False,
     user_data_dir: str | None = None,
+    channel: str | None = "chrome",
+    cdp_url: str | None = None,
+    attach: bool = False,
+    all_tabs: bool = False,
     sync_render: bool = False,
     deploy: bool = False,
     skip_verify: bool = False,
@@ -184,27 +220,36 @@ def capture_sessions(
         nonlocal captured_tuf_token
         req = response.request
         url = req.url
-        headers = req.headers or {}
-        host = (urlparse(url).hostname or "").lower()
+        if not any(domain in url for domain in ALLOWED_HOSTS):
+            return
 
-        if host == "backend-go.takeuforward.org":
+        if "backend-go.takeuforward.org" in url:
+            headers = req.headers or {}
             auth = headers.get("authorization") or headers.get("Authorization") or ""
             if auth.lower().startswith("bearer "):
                 token = auth.split(None, 1)[1].strip()
                 if token:
                     captured_tuf_token = token
 
-        if not should_capture_request(req.method, url):
+        method = req.method
+        if not should_capture_request(method, url):
             return
 
-        try:
-            resp_body = response.text()
-        except Exception:  # noqa: BLE001
-            resp_body = None
+        headers = req.headers or {}
+        content_type = (response.headers or {}).get("content-type", "").lower()
+        resp_body = None
+        if "json" in content_type and (
+            method.upper() in ("POST", "PUT", "PATCH") or len(exchanges) < 100
+        ):
+            try:
+                text = response.text()
+                resp_body = text[:16384] if len(text) > 16384 else text
+            except Exception:  # noqa: BLE001
+                resp_body = None
 
         exchanges.append(
             sanitize_exchange(
-                method=req.method,
+                method=method,
                 url=url,
                 status=response.status,
                 req_headers=headers,
@@ -213,32 +258,65 @@ def capture_sessions(
             )
         )
 
-    with sync_playwright() as p:
-        browser = None
-        if user_data_dir:
-            profile_path = Path(user_data_dir)
-            profile_path.mkdir(parents=True, exist_ok=True)
-            context = p.chromium.launch_persistent_context(str(profile_path), headless=headless)
-        else:
-            browser = p.chromium.launch(headless=headless)
-            context = browser.new_context()
+    def _launch_context(p):
+        target_cdp = cdp_url
+        if attach and not target_cdp:
+            target_cdp = discover_chrome_cdp_url()
+            if not target_cdp:
+                raise RuntimeError(
+                    "Could not find Chrome DevToolsActivePort. Open Chrome and enable "
+                    "remote debugging at chrome://inspect/#remote-debugging, or pass --cdp-url."
+                )
+            print("Attaching to your running Chrome window via remote debugging...")
+            print("If Chrome asks to allow remote debugging, click Allow in Chrome.")
 
+        if target_cdp:
+            attached = p.chromium.connect_over_cdp(target_cdp, timeout=60000)
+            ctx = attached.contexts[0] if attached.contexts else attached.new_context()
+            return attached, ctx, True
+
+        launch_kwargs = {"headless": headless}
+        if channel:
+            launch_kwargs["channel"] = channel
+
+        try:
+            if user_data_dir:
+                profile_path = Path(user_data_dir)
+                profile_path.mkdir(parents=True, exist_ok=True)
+                return None, p.chromium.launch_persistent_context(str(profile_path), **launch_kwargs), False
+            b = p.chromium.launch(**launch_kwargs)
+            return b, b.new_context(), False
+        except Exception:  # noqa: BLE001
+            launch_kwargs.pop("channel", None)
+            if user_data_dir:
+                return None, p.chromium.launch_persistent_context(str(Path(user_data_dir)), **launch_kwargs), False
+            b = p.chromium.launch(**launch_kwargs)
+            return b, b.new_context(), False
+
+    with sync_playwright() as p:
+        browser, context, is_cdp = _launch_context(p)
         context.on("response", _on_response)
 
-        pages = []
-        for idx, name in enumerate(requested):
-            page = context.pages[0] if idx == 0 and context.pages else context.new_page()
-            page.goto(PLATFORM_URLS[name], wait_until="domcontentloaded")
-            pages.append(page)
-
-        print(f"\nOpened tabs for: {', '.join(requested)}")
-        print("Sign in manually and submit once on each platform you want to capture.")
-        input("Press Enter here when finished to save tokens and redacted API schemas... ")
+        if all_tabs or len(requested) == 1:
+            for idx, name in enumerate(requested):
+                page = context.pages[0] if idx == 0 and context.pages and not is_cdp else context.new_page()
+                _safe_goto(page, PLATFORM_URLS[name])
+            print(f"\nOpened tabs for: {', '.join(requested)}")
+            print("Sign in manually and submit once on each platform you want to capture.")
+            input("Press Enter here when finished to save tokens and redacted API schemas... ")
+        else:
+            page = context.new_page() if is_cdp else (context.pages[0] if context.pages else context.new_page())
+            for name in requested:
+                _safe_goto(page, PLATFORM_URLS[name])
+                print(f"\n[{name}] Opened {PLATFORM_URLS[name]}")
+                print(f"[{name}] Sign in and submit once, then press Enter to continue...")
+                input()
 
         cookies = context.cookies()
-        context.close()
-        if browser is not None:
-            browser.close()
+        if not is_cdp:
+            context.close()
+            if browser is not None:
+                browser.close()
 
     updates: dict[str, str] = {}
     if "leetcode" in requested:
@@ -309,6 +387,10 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--summary-file", default=".capture/summary.json", help="Path to redacted schema output")
     parser.add_argument("--headless", action="store_true", help="Run Chromium headless (not recommended for login)")
     parser.add_argument("--user-data-dir", default=None, help="Optional persistent browser profile dir")
+    parser.add_argument("--channel", default="chrome", help="Browser channel (default: chrome, falls back to chromium)")
+    parser.add_argument("--attach", action="store_true", help="Attach to your already-open Chrome (requires chrome://inspect/#remote-debugging)")
+    parser.add_argument("--cdp-url", default=None, help="Attach to an explicit Chrome DevTools URL (e.g. http://127.0.0.1:9222)")
+    parser.add_argument("--all-tabs", action="store_true", help="Open all platform tabs at once instead of one by one")
     parser.add_argument("--sync-render", action="store_true", help="Sync captured keys to Render per-key API")
     parser.add_argument("--deploy", action="store_true", help="Trigger Render deploy after syncing")
     parser.add_argument("--skip-verify", action="store_true", help="Skip LeetCode session check")
@@ -321,6 +403,10 @@ def main(argv: list[str] | None = None) -> int:
         summary_path=Path(args.summary_file),
         headless=args.headless,
         user_data_dir=args.user_data_dir,
+        channel=None if args.channel == "chromium" else args.channel,
+        cdp_url=args.cdp_url,
+        attach=args.attach,
+        all_tabs=args.all_tabs,
         sync_render=args.sync_render,
         deploy=args.deploy,
         skip_verify=args.skip_verify,

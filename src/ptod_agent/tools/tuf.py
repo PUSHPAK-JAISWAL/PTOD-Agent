@@ -19,16 +19,18 @@ async def get_tuf_potd() -> str:
 
 
 @tool
-async def submit_tuf_potd(slug: str, code: str) -> str:
+async def submit_tuf_potd(slug: str, code: str, problem_id: str = "") -> str:
     """Submit a Python solution for today's takeUforward POTD. Respects DRY_RUN and auth settings."""
     settings = get_settings()
     try:
         result = await tuf_client.submit_solution(
             slug=slug,
             code=code,
+            problem_id=problem_id,
             cookie=settings.tuf_cookie,
             token=settings.tuf_token,
             dry_run=effective_dry_run(settings.dry_run),
+            timeout=settings.http_timeout_seconds,
         )
         return json.dumps(result)
     except Exception as exc:  # noqa: BLE001

@@ -1,3 +1,4 @@
+import asyncio
 import json
 import re
 
@@ -10,6 +11,8 @@ POTD_URL = "https://www.geeksforgeeks.org/problem-of-the-day"
 POTD_API_URL = "https://practiceapi.geeksforgeeks.org/api/vr/problems-of-day/problem/today/"
 PROBLEM_API_URL = "https://practiceapi.geeksforgeeks.org/api/vr/problems/{slug}/"
 METAINFO_URL = "https://practiceapi.geeksforgeeks.org/api/latest/problems/{slug}/metainfo/?slim=1"
+SUBMIT_URL = "https://practiceapiorigin.geeksforgeeks.org/api/latest/problems/{slug}/submit/compile/"
+POLL_URL = "https://practiceapiorigin.geeksforgeeks.org/api/latest/problems/submission/submit/result/"
 PROBLEM_LINK_RE = re.compile(r"https?://(?:www\.|practice\.)?geeksforgeeks\.org/problems/([a-z0-9-]+)/\d+")
 REL_PROBLEM_RE = re.compile(r"^/problems/([a-z0-9-]+)/\d+")
 
@@ -168,8 +171,11 @@ async def fetch_daily_problem(timeout: float = 30.0) -> dict:
             main_block = soup.find("main") or soup.body
             statement = _clean_statement(str(main_block))[:4000] if main_block else ""
 
+        problem_id = str(prob_data.get("id") or meta_data.get("id") or "")
+
         return {
             "platform": "gfg",
+            "problem_id": problem_id,
             "title": str(title).strip(),
             "slug": slug,
             "difficulty": str(difficulty).strip(),
@@ -180,7 +186,30 @@ async def fetch_daily_problem(timeout: float = 30.0) -> dict:
         }
 
 
-async def submit_solution(slug: str, code: str, cookie: str = "", dry_run: bool = True) -> dict:
+def _is_challenge_html(text: str) -> bool:
+    low = (text or "").lower()
+    return any(marker in low for marker in ("just a moment", "cf-chl", "turnstile"))
+
+
+def _auth_expired(slug: str, http_status: int) -> dict:
+    return {
+        "platform": "gfg",
+        "slug": slug,
+        "status": "auth_expired",
+        "action_required": "Refresh GFG_COOKIE via: uv run python scripts/update_tokens.py --sync-render",
+        "http_status": http_status,
+        "submitted": False,
+    }
+
+
+async def submit_solution(
+    slug: str,
+    code: str,
+    problem_id: str = "",
+    cookie: str = "",
+    dry_run: bool = True,
+    timeout: float = 30.0,
+) -> dict:
     if dry_run:
         return {"platform": "gfg", "slug": slug, "status": "dry_run", "submitted": False, "code": code}
     if not cookie:
@@ -188,22 +217,114 @@ async def submit_solution(slug: str, code: str, cookie: str = "", dry_run: bool 
             "platform": "gfg",
             "slug": slug,
             "status": "missing_credentials",
-            "action_required": (
-                "Set GFG_COOKIE via: uv run python scripts/update_tokens.py --sync-render "
-                "(GFG submit endpoint is not yet wired)"
-            ),
+            "action_required": "Set GFG_COOKIE via: uv run python scripts/update_tokens.py --sync-render",
             "submitted": False,
             "code": code,
         }
-    return {
-        "platform": "gfg",
-        "slug": slug,
-        "status": "not_implemented",
-        "action_required": (
-            "GFG submit endpoint is not yet wired: copy the POST Request URL, headers (cookie/CSRF), "
-            'and JSON body from DevTools Network (Fetch/XHR) for the request returning {"results": {"submission_id": "..."}}'
-        ),
-        "submitted": False,
-        "reason": "GFG has no public submission API; wire verified session endpoint when ready.",
-        "code": code,
+    if not problem_id:
+        return {
+            "platform": "gfg",
+            "slug": slug,
+            "status": "missing_problem_id",
+            "action_required": "GFG numeric problem_id (pid) is required to poll submission results.",
+            "submitted": False,
+        }
+
+    headers = {
+        **BROWSER_HEADERS,
+        "Origin": "https://www.geeksforgeeks.org",
+        "Referer": "https://www.geeksforgeeks.org/",
+        "Cookie": cookie,
     }
+    submit_form = {
+        "source": (None, "https://www.geeksforgeeks.org"),
+        "request_type": (None, "solutionCheck"),
+        "userCode": (None, code),
+        "language": (None, "python3"),
+    }
+
+    async with httpx.AsyncClient(timeout=timeout, follow_redirects=True) as client:
+        resp = await client.post(SUBMIT_URL.format(slug=slug), headers=headers, files=submit_form)
+        if resp.status_code in (401, 403):
+            return _auth_expired(slug, resp.status_code)
+        try:
+            body = resp.json()
+        except json.JSONDecodeError:
+            if _is_challenge_html(resp.text):
+                return {
+                    "platform": "gfg",
+                    "slug": slug,
+                    "status": "blocked_by_challenge",
+                    "action_required": "Refresh GFG_COOKIE via: uv run python scripts/update_tokens.py --sync-render",
+                    "http_status": resp.status_code,
+                    "submitted": False,
+                }
+            return {
+                "platform": "gfg",
+                "slug": slug,
+                "status": "unexpected_non_json_response",
+                "http_status": resp.status_code,
+                "submitted": False,
+            }
+
+        results = body.get("results") or {}
+        submission_id = results.get("submission_id")
+        if not submission_id:
+            return {
+                "platform": "gfg",
+                "slug": slug,
+                "status": "submit_error",
+                "http_status": resp.status_code,
+                "detail": body.get("errorMessage") or body,
+                "submitted": False,
+            }
+
+        poll_form = {
+            "sub_id": (None, str(submission_id)),
+            "sub_type": (None, "solutionCheck"),
+            "pid": (None, str(problem_id)),
+        }
+        for _ in range(15):
+            await asyncio.sleep(1.5)
+            poll_resp = await client.post(POLL_URL, headers=headers, files=poll_form)
+            if poll_resp.status_code in (401, 403):
+                return _auth_expired(slug, poll_resp.status_code)
+            if poll_resp.status_code != 200:
+                continue
+            try:
+                result = poll_resp.json()
+            except json.JSONDecodeError:
+                continue
+            status = str(result.get("status") or "")
+            view_mode = str(result.get("view_mode") or "")
+            if status in ("PICKED", "QUEUED", ""):
+                continue
+            if status == "calculated" and view_mode == "correct":
+                continue
+            msg = result.get("message")
+            msg_error = msg.get("error") if isinstance(msg, dict) else (msg if isinstance(msg, str) else None)
+            if status == "SUCCESS" and view_mode == "correct" and not msg_error:
+                verdict = "Accepted"
+            elif msg_error:
+                verdict = str(msg_error)
+            else:
+                verdict = status
+            return {
+                "platform": "gfg",
+                "slug": slug,
+                "submission_id": str(submission_id),
+                "status": verdict,
+                "judge_status": status,
+                "view_mode": view_mode,
+                "error_message": str(msg_error) if msg_error else None,
+                "constraint_failures": result.get("constraint_failures"),
+                "submitted": True,
+            }
+
+        return {
+            "platform": "gfg",
+            "slug": slug,
+            "submission_id": str(submission_id),
+            "status": "pending_timeout",
+            "submitted": True,
+        }

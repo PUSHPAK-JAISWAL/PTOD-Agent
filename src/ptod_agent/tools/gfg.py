@@ -19,15 +19,17 @@ async def get_gfg_potd() -> str:
 
 
 @tool
-async def submit_gfg_potd(slug: str, code: str) -> str:
+async def submit_gfg_potd(slug: str, code: str, problem_id: str = "") -> str:
     """Submit a Python3 solution for today's GeeksforGeeks POTD. Respects DRY_RUN and auth settings."""
     settings = get_settings()
     try:
         result = await gfg_client.submit_solution(
             slug=slug,
             code=code,
+            problem_id=problem_id,
             cookie=settings.gfg_cookie,
             dry_run=effective_dry_run(settings.dry_run),
+            timeout=settings.http_timeout_seconds,
         )
         return json.dumps(result)
     except Exception as exc:  # noqa: BLE001

@@ -19,8 +19,10 @@ from ptod_agent.runtime import (
     compact_text,
     dry_run_override,
     extract_python_code,
+    parse_effort_ladder,
     send_notification,
 )
+from ptod_agent.tools.code_check import run_python_smoke_test, validate_python_code
 
 
 def _fake_async_client_cls(handler):
@@ -117,20 +119,29 @@ def test_extract_python_code_strips_fences():
 
 
 def test_build_llm_config():
+    defaults = Settings(_env_file=None, groq_api_key="test-key-not-real")
+    assert defaults.llm_max_completion_tokens == 2000
+    assert defaults.llm_effort_ladder == "low,medium,high"
+    assert defaults.local_test_timeout_seconds == 2.0
+
     settings = Settings(
+        _env_file=None,
         groq_api_key="test-key-not-real",
         groq_model="openai/gpt-oss-120b",
         llm_reasoning_effort="low",
-        llm_max_completion_tokens=1600,
+        llm_max_completion_tokens=2000,
         llm_max_retries=3,
     )
     llm = agent.build_llm(settings)
     assert llm.reasoning_effort == "low"
     assert llm.model_kwargs["include_reasoning"] is False
-    assert llm.model_kwargs["max_completion_tokens"] == 1600
+    assert llm.model_kwargs["max_completion_tokens"] == 2000
     assert llm.reasoning_format is None
     assert llm.max_tokens is None
     assert llm.max_retries == 3
+
+    llm_high = agent.build_llm(settings, "high")
+    assert llm_high.reasoning_effort == "high"
 
 
 @pytest.mark.anyio
@@ -175,7 +186,7 @@ async def test_run_potd_agent_parallel_concurrency_and_semaphore(monkeypatch):
     monkeypatch.setattr(leetcode_client, "fetch_daily_problem", _make_fetch("leetcode"))
     monkeypatch.setattr(gfg_client, "fetch_daily_problem", _make_fetch("gfg"))
     monkeypatch.setattr(tuf_client, "fetch_daily_problem", _make_fetch("tuf"))
-    monkeypatch.setattr(agent, "build_llm", lambda settings: _FakeLLM())
+    monkeypatch.setattr(agent, "build_llm", lambda settings, effort=None: _FakeLLM())
 
     settings = Settings(groq_api_key="dummy-key", llm_max_concurrency=2, dry_run=True)
     token = dry_run_override.set(True)
@@ -200,7 +211,7 @@ async def test_run_potd_agent_isolates_platform_failure(monkeypatch):
             "title": "Two Sum",
             "slug": "two-sum",
             "question_id": "1",
-            "starter_code": "class Solution:\n    pass",
+            "starter_code": "def solve():\n    pass",
             "statement": "Find two indices.",
             "status": "ok",
         }
@@ -225,7 +236,7 @@ async def test_run_potd_agent_isolates_platform_failure(monkeypatch):
     monkeypatch.setattr(leetcode_client, "fetch_daily_problem", _lc_fetch)
     monkeypatch.setattr(gfg_client, "fetch_daily_problem", _gfg_fetch)
     monkeypatch.setattr(tuf_client, "fetch_daily_problem", _tuf_fetch)
-    monkeypatch.setattr(agent, "build_llm", lambda settings: _FakeLLM())
+    monkeypatch.setattr(agent, "build_llm", lambda settings, effort=None: _FakeLLM())
 
     settings = Settings(groq_api_key="dummy-key", llm_max_concurrency=2, dry_run=True)
     token = dry_run_override.set(True)
@@ -251,7 +262,7 @@ async def test_run_potd_agent_dry_run_uses_submit_tools(monkeypatch):
             "title": "Two Sum",
             "slug": "two-sum",
             "question_id": "1",
-            "starter_code": "class Solution:\n    pass",
+            "starter_code": "def solve():\n    pass",
             "statement": "Find two indices.",
             "status": "ok",
         }
@@ -267,7 +278,7 @@ async def test_run_potd_agent_dry_run_uses_submit_tools(monkeypatch):
 
     monkeypatch.setattr(leetcode_client, "fetch_daily_problem", _lc_fetch)
     monkeypatch.setattr(leetcode_client, "submit_solution", _fake_submit)
-    monkeypatch.setattr(agent, "build_llm", lambda settings: _FakeLLM())
+    monkeypatch.setattr(agent, "build_llm", lambda settings, effort=None: _FakeLLM())
 
     settings = Settings(
         groq_api_key="dummy-key",
@@ -361,7 +372,7 @@ async def test_agent_syntax_error_skips_submit(monkeypatch):
             "title": "Two Sum",
             "slug": "two-sum",
             "question_id": "1",
-            "starter_code": "class Solution:\n    pass",
+            "starter_code": "def solve():\n    pass",
             "statement": "Find two indices.",
             "status": "ok",
         }
@@ -380,9 +391,9 @@ async def test_agent_syntax_error_skips_submit(monkeypatch):
 
     monkeypatch.setattr(leetcode_client, "fetch_daily_problem", _lc_fetch)
     monkeypatch.setattr(leetcode_client, "submit_solution", _fake_submit)
-    monkeypatch.setattr(agent, "build_llm", lambda settings: _FakeLLM())
+    monkeypatch.setattr(agent, "build_llm", lambda settings, effort=None: _FakeLLM())
 
-    settings = Settings(groq_api_key="dummy-key", dry_run=True)
+    settings = Settings(groq_api_key="dummy-key", llm_effort_ladder="low", dry_run=True)
     result = await agent.run_potd_agent_async(settings, ["leetcode"])
     item = result["results"][0]
     assert submit_called is False
@@ -428,7 +439,7 @@ async def test_agent_retries_429_and_reports_usage(monkeypatch):
 
     monkeypatch.setattr(agent.asyncio, "sleep", _fake_sleep)
     monkeypatch.setattr(leetcode_client, "fetch_daily_problem", _lc_fetch)
-    monkeypatch.setattr(agent, "build_llm", lambda settings: _FakeLLM())
+    monkeypatch.setattr(agent, "build_llm", lambda settings, effort=None: _FakeLLM())
 
     settings = Settings(groq_api_key="dummy-key", llm_max_retries=3, dry_run=True)
     token = dry_run_override.set(True)
@@ -753,12 +764,143 @@ async def test_gfg_fetch_next_data_and_practiceapi_fallback(monkeypatch):
 
 @pytest.mark.anyio
 async def test_gfg_and_tuf_submit_missing_creds_and_not_implemented():
-    assert (await gfg_client.submit_solution("s", "pass", cookie="", dry_run=False))["status"] == "missing_credentials"
-    assert (await gfg_client.submit_solution("s", "pass", cookie="c=1", dry_run=False))["status"] == "not_implemented"
-    assert (await tuf_client.submit_solution("s", "pass", cookie="", token="", dry_run=False))[
+    assert (await gfg_client.submit_solution("s", "pass", problem_id="1", cookie="", dry_run=False))[
         "status"
     ] == "missing_credentials"
-    assert (await tuf_client.submit_solution("s", "pass", token="tok", dry_run=False))["status"] == "not_implemented"
+    assert (await gfg_client.submit_solution("s", "pass", problem_id="", cookie="c=1", dry_run=False))[
+        "status"
+    ] == "missing_problem_id"
+    assert (await tuf_client.submit_solution("s", "pass", problem_id="1", cookie="", token="", dry_run=False))[
+        "status"
+    ] == "missing_credentials"
+    assert (await tuf_client.submit_solution("s", "pass", problem_id="", token="tok", dry_run=False))[
+        "status"
+    ] == "missing_problem_id"
+
+
+@pytest.mark.anyio
+async def test_gfg_submit_and_poll_flow(monkeypatch):
+    calls = []
+    poll_responses = [
+        _json_response(200, {"status": "QUEUED", "view_mode": ""}),
+        _json_response(200, {"status": "SUCCESS", "view_mode": "correct", "message": ""}),
+    ]
+
+    async def _handler(method, url, kwargs):
+        calls.append((method, url, kwargs))
+        if "submit/compile" in url:
+            return _json_response(200, {"results": {"submission_id": "gfg-sub-1"}}, url=url)
+        return poll_responses.pop(0)
+
+    async def _noop_sleep(_):
+        return None
+
+    monkeypatch.setattr(gfg_client.httpx, "AsyncClient", _fake_async_client_cls(_handler))
+    monkeypatch.setattr(gfg_client.asyncio, "sleep", _noop_sleep)
+
+    res = await gfg_client.submit_solution(
+        slug="card-rotation5834",
+        code="class Solution:\n    pass",
+        problem_id="704864",
+        cookie="gfg=ok",
+        dry_run=False,
+    )
+    assert res["status"] == "Accepted"
+    assert res["judge_status"] == "SUCCESS"
+    assert res["submitted"] is True
+    assert res["submission_id"] == "gfg-sub-1"
+    assert calls[0][1] == gfg_client.SUBMIT_URL.format(slug="card-rotation5834")
+    assert calls[0][2]["files"]["language"] == (None, "python3")
+    assert calls[0][2]["files"]["request_type"] == (None, "solutionCheck")
+    assert calls[1][1] == gfg_client.POLL_URL
+    assert calls[1][2]["files"]["pid"] == (None, "704864")
+
+    async def _tle_handler(method, url, kwargs):
+        if "submit/compile" in url:
+            return _json_response(200, {"results": {"submission_id": "gfg-sub-tle"}}, url=url)
+        return _json_response(
+            200,
+            {
+                "status": "SUCCESS",
+                "view_mode": "runtime",
+                "message": {"error": "Time limit exceeded", "file_output": "HUGE_BLOB"},
+            },
+        )
+
+    monkeypatch.setattr(gfg_client.httpx, "AsyncClient", _fake_async_client_cls(_tle_handler))
+    tle = await gfg_client.submit_solution("s", "pass", problem_id="704864", cookie="ok", dry_run=False)
+    assert tle["status"] == "Time limit exceeded"
+    assert tle["judge_status"] == "SUCCESS"
+    assert "HUGE_BLOB" not in json.dumps(tle)
+
+    async def _expired_handler(method, url, kwargs):
+        return _text_response(403, "Forbidden", url=url)
+
+    monkeypatch.setattr(gfg_client.httpx, "AsyncClient", _fake_async_client_cls(_expired_handler))
+    exp = await gfg_client.submit_solution("s", "pass", problem_id="1", cookie="old", dry_run=False)
+    assert exp["status"] == "auth_expired"
+    assert exp["submitted"] is False
+
+
+@pytest.mark.anyio
+async def test_tuf_submit_and_poll_flow(monkeypatch):
+    calls = []
+    poll_responses = [
+        _json_response(200, {"success": True, "data": {"completed": False, "status": "Running"}}),
+        _json_response(
+            200,
+            {
+                "success": True,
+                "data": {
+                    "completed": True,
+                    "status": "Accepted",
+                    "passed_test_cases": 10,
+                    "total_test_cases": 10,
+                    "time": "12 ms",
+                    "memory": "14 MB",
+                },
+            },
+        ),
+    ]
+
+    async def _handler(method, url, kwargs):
+        calls.append((method, url, kwargs))
+        if method == "POST":
+            return _json_response(200, {"success": True, "data": {"submission_id": "tuf-sub-1"}}, url=url)
+        return poll_responses.pop(0)
+
+    async def _noop_sleep(_):
+        return None
+
+    monkeypatch.setattr(tuf_client.httpx, "AsyncClient", _fake_async_client_cls(_handler))
+    monkeypatch.setattr(tuf_client.asyncio, "sleep", _noop_sleep)
+
+    res = await tuf_client.submit_solution(
+        slug="binary-subarrays-with-sum",
+        code="class Solution:\n    pass",
+        problem_id="923",
+        cookie="tuf=ok",
+        dry_run=False,
+    )
+    assert res["status"] == "Accepted"
+    assert res["submitted"] is True
+    assert res["passed_test_cases"] == 10
+    assert res["total_test_cases"] == 10
+    assert calls[0][1] == tuf_client.SUBMIT_URL
+    assert calls[0][2]["json"]["language"] == "python"
+    assert calls[0][2]["json"]["mode"] == "dsa_practice"
+    assert calls[0][2]["json"]["problem_id"] == "923"
+    assert "Idempotency-Key" in calls[0][2]["headers"]
+    assert calls[1][1] == tuf_client.POLL_URL
+    assert calls[1][2]["params"]["submission_id"] == "tuf-sub-1"
+
+    async def _expired_handler(method, url, kwargs):
+        return _text_response(401, "Unauthorized", url=url)
+
+    monkeypatch.setattr(tuf_client.httpx, "AsyncClient", _fake_async_client_cls(_expired_handler))
+    exp = await tuf_client.submit_solution("s", "pass", problem_id="923", cookie="old", dry_run=False)
+    assert exp["status"] == "auth_expired"
+    assert exp["submitted"] is False
 
 
 @pytest.mark.anyio
@@ -775,7 +917,7 @@ async def test_tuf_fetch_daily_problem(monkeypatch):
         "<p>Fun Facts</p>"
         "<p>Trivia ignored.</p>"
         "</main>"
-        r'<script>self.__next_f.push([1,"{\"starterCodeByLanguage\":{\"python\":\"class Solution:\\n    def groupAnagrams(self, strs):\\n        pass\"}}"])</script>'
+        r'<script>self.__next_f.push([1,"{\"problemId\":\"923\",\"starterCodeByLanguage\":{\"python\":\"class Solution:\\n    def groupAnagrams(self, strs):\\n        pass\"}}"])</script>'
         "</body></html>"
     )
 
@@ -787,6 +929,7 @@ async def test_tuf_fetch_daily_problem(monkeypatch):
     monkeypatch.setattr(tuf_client.httpx, "AsyncClient", _fake_async_client_cls(_handler))
     res = await tuf_client.fetch_daily_problem()
     assert res["platform"] == "tuf"
+    assert res["problem_id"] == "923"
     assert res["slug"] == "group-words-by-anagrams"
     assert res["title"] == "Group Words by Anagrams"
     assert "Group all anagrams together." in res["statement"]
@@ -860,7 +1003,7 @@ async def test_agent_passes_question_id_when_live(monkeypatch):
     )
     monkeypatch.setattr(leetcode_client, "fetch_daily_problem", _lc_fetch)
     monkeypatch.setattr(leetcode_client, "submit_solution", _fake_submit)
-    monkeypatch.setattr(agent, "build_llm", lambda s: _FakeLLM())
+    monkeypatch.setattr(agent, "build_llm", lambda s, effort=None: _FakeLLM())
     monkeypatch.setattr("ptod_agent.tools.leetcode.get_settings", lambda: settings)
 
     token = dry_run_override.set(False)
@@ -1165,3 +1308,357 @@ def test_capture_sanitize_exchange_strips_all_values():
         "123456",
     ):
         assert leaked not in serialized
+
+
+def _load_import_curl_module():
+    repo_root = str(Path(__file__).resolve().parent.parent)
+    added = repo_root not in sys.path
+    if added:
+        sys.path.insert(0, repo_root)
+    try:
+        script_path = Path(repo_root) / "scripts" / "import_curl.py"
+        spec = importlib.util.spec_from_file_location("import_curl", script_path)
+        assert spec and spec.loader
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        return module
+    finally:
+        if added and repo_root in sys.path:
+            sys.path.remove(repo_root)
+
+
+def test_import_curl_parses_and_redacts(tmp_path):
+    mod = _load_import_curl_module()
+    raw = (
+        "curl 'https://practiceapi.geeksforgeeks.org/api/latest/problems/foo/submit/' \\\n"
+        "  -H 'content-type: application/json' \\\n"
+        "  -H 'cookie: sessionid=gfg-secret; _ga=drop-me' \\\n"
+        "  --data-raw '{\"code\":\"class Solution: pass\",\"language\":\"python3\"}'"
+    )
+    parsed = mod.parse_curl_command(raw)
+    assert parsed["method"] == "POST"
+    assert "practiceapi.geeksforgeeks.org" in parsed["url"]
+    assert mod.extract_tokens_from_curl(parsed) == {"GFG_COOKIE": "sessionid=gfg-secret"}
+
+    env_path = tmp_path / ".env"
+    env_path.write_text("GROQ_API_KEY=keep\n", encoding="utf-8")
+    summary_path = tmp_path / "summary.json"
+    result = mod.import_curl(raw, env_path, summary_path, skip_verify=True)
+    assert result["updated_keys"] == ["GFG_COOKIE"]
+    assert "GFG_COOKIE=sessionid=gfg-secret" in env_path.read_text(encoding="utf-8")
+    assert "GROQ_API_KEY=keep" in env_path.read_text(encoding="utf-8")
+
+    summary_text = summary_path.read_text(encoding="utf-8")
+    assert "gfg-secret" not in summary_text
+    assert "class Solution" not in summary_text
+    assert '"language": "str"' in summary_text
+
+
+def test_import_curl_extracts_leetcode_and_tuf_tokens():
+    mod = _load_import_curl_module()
+    lc_raw = (
+        "curl 'https://leetcode.com/problems/two-sum/submit/' "
+        "-H 'x-csrftoken: lc-csrf-hdr' "
+        "-H 'cookie: LEETCODE_SESSION=lc-sess; csrftoken=lc-csrf-cookie'"
+    )
+    assert mod.extract_tokens_from_curl(mod.parse_curl_command(lc_raw)) == {
+        "LEETCODE_SESSION": "lc-sess",
+        "LEETCODE_CSRFTOKEN": "lc-csrf-cookie",
+    }
+
+    tuf_raw = (
+        "curl 'https://backend-go.takeuforward.org/api/v1/submit' "
+        "-H 'authorization: Bearer tuf-jwt-secret' "
+        "-H 'cookie: tuf_sid=abc; _fbp=drop'"
+    )
+    assert mod.extract_tokens_from_curl(mod.parse_curl_command(tuf_raw)) == {
+        "TUF_COOKIE": "tuf_sid=abc",
+        "TUF_TOKEN": "tuf-jwt-secret",
+    }
+
+
+def test_discover_chrome_cdp_url(tmp_path):
+    mod = _load_capture_session_module()
+    port_file = tmp_path / "DevToolsActivePort"
+    port_file.write_text("9222\n/devtools/browser/abc-123\n", encoding="utf-8")
+    assert mod.discover_chrome_cdp_url(port_file) == "ws://127.0.0.1:9222/devtools/browser/abc-123"
+    assert mod.discover_chrome_cdp_url(tmp_path / "missing") is None
+
+
+def test_tuf_prefers_today_potd_over_archive_link():
+    html = (
+        '<a href="/practice/dsa/yesterday-archive">Yesterday</a>'
+        r'<script>self.__next_f.push([1,"{\"tracks\":[{\"problem\":{\"problemId\":923,\"slug\":\"binary-subarrays-with-sum\"}}],\"queryKey\":[\"potd\",\"today\",\"dsa\"]}"])</script>'
+    )
+    slug, url, pid = tuf_client._find_today_potd_from_html(html)
+    assert slug == "binary-subarrays-with-sum"
+    assert url == "https://takeuforward.org/practice/dsa/binary-subarrays-with-sum"
+    assert pid == "923"
+
+
+def test_parse_effort_ladder():
+    assert parse_effort_ladder("low,medium,high") == ("low", "medium", "high")
+    assert parse_effort_ladder(" HIGH , low, high, bogus, medium , low ") == ("high", "low", "medium")
+    assert parse_effort_ladder("") == ("low", "medium", "high")
+    assert parse_effort_ladder("invalid,nope") == ("low", "medium", "high")
+
+
+@pytest.mark.anyio
+async def test_validate_python_code_tool():
+    ok_res = json.loads(await validate_python_code.ainvoke({"code": "class Solution:\n    pass\n"}))
+    assert ok_res == {"ok": True, "error": ""}
+
+    bad_res = json.loads(await validate_python_code.ainvoke({"code": "def broken(:\n    pass"}))
+    assert bad_res["ok"] is False
+    assert "line 1" in bad_res["error"]
+
+    empty_res = json.loads(await validate_python_code.ainvoke({"code": "   "}))
+    assert empty_res == {"ok": False, "error": "empty code"}
+
+
+@pytest.mark.anyio
+async def test_run_python_smoke_test_tool(monkeypatch):
+    monkeypatch.setenv("GROQ_API_KEY", "super-secret-env-should-be-hidden")
+
+    valid_code = (
+        "class Solution:\n"
+        "    def solve(self, nums: List[int]) -> int:\n"
+        "        return sum(nums)\n"
+    )
+    starter = "class Solution:\n    def solve(self, nums: List[int]) -> int:\n"
+    ok_res = json.loads(await run_python_smoke_test.ainvoke({"code": valid_code, "starter_code": starter}))
+    assert ok_res == {"ok": True, "error": ""}
+
+    crash_code = "raise RuntimeError('boom on import')\n"
+    crash_res = json.loads(await run_python_smoke_test.ainvoke({"code": crash_code}))
+    assert crash_res["ok"] is False
+    assert "boom on import" in crash_res["error"]
+
+    timeout_code = "import time\ntime.sleep(5)\n"
+    timeout_res = json.loads(
+        await run_python_smoke_test.ainvoke({"code": timeout_code, "timeout_seconds": 0.5})
+    )
+    assert timeout_res["ok"] is False
+    assert "timed out" in timeout_res["error"].lower()
+
+    env_leak_check = (
+        "import os\n"
+        "if os.environ.get('GROQ_API_KEY'):\n"
+        "    raise RuntimeError('LEAKED')\n"
+        "class Solution:\n"
+        "    pass\n"
+    )
+    env_res = json.loads(await run_python_smoke_test.ainvoke({"code": env_leak_check}))
+    assert env_res == {"ok": True, "error": ""}
+
+
+@pytest.mark.anyio
+async def test_agent_escalation_happy_path_single_call(monkeypatch):
+    efforts = []
+
+    async def _lc_fetch(timeout: float = 30.0):
+        return {
+            "platform": "leetcode",
+            "title": "Two Sum",
+            "slug": "two-sum",
+            "question_id": "1",
+            "starter_code": "class Solution:\n    def twoSum(self, nums: List[int], target: int) -> List[int]:\n",
+            "statement": "Find two indices.",
+        }
+
+    async def _fake_submit(**kwargs):
+        return {"platform": "leetcode", "slug": kwargs["slug"], "status": "Accepted", "submitted": True}
+
+    def _build(settings, effort=None):
+        efforts.append(effort)
+
+        class _FakeLLM:
+            async def ainvoke(self, messages):
+                return SimpleNamespace(
+                    content=(
+                        "class Solution:\n"
+                        "    def twoSum(self, nums: List[int], target: int) -> List[int]:\n"
+                        "        return [0, 1]\n"
+                    ),
+                    usage_metadata={"input_tokens": 100, "output_tokens": 20, "total_tokens": 120},
+                )
+
+        return _FakeLLM()
+
+    settings = Settings(groq_api_key="dummy-key", leetcode_session="s", leetcode_csrftoken="c", dry_run=False)
+    monkeypatch.setattr(leetcode_client, "fetch_daily_problem", _lc_fetch)
+    monkeypatch.setattr(leetcode_client, "submit_solution", _fake_submit)
+    monkeypatch.setattr(agent, "build_llm", _build)
+    monkeypatch.setattr("ptod_agent.tools.leetcode.get_settings", lambda: settings)
+
+    token = dry_run_override.set(False)
+    try:
+        res = await agent.run_potd_agent_async(settings, ["leetcode"])
+    finally:
+        dry_run_override.reset(token)
+
+    item = res["results"][0]
+    assert efforts == ["low"]
+    assert item["status"] == "Accepted"
+    assert item["reasoning_effort"] == "low"
+    assert len(item["attempts"]) == 1
+    assert item["usage"] == {"input_tokens": 100, "output_tokens": 20, "total_tokens": 120}
+
+
+@pytest.mark.anyio
+async def test_agent_escalation_tle_retries_medium_and_stops(monkeypatch):
+    llm_calls = []
+    submit_count = 0
+
+    async def _lc_fetch(timeout: float = 30.0):
+        return {
+            "platform": "leetcode",
+            "title": "Slow Problem",
+            "slug": "slow-problem",
+            "question_id": "9",
+            "starter_code": "class Solution:\n    def solve(self, nums: List[int]) -> int:\n",
+            "statement": "Compute efficiently.",
+        }
+
+    async def _fake_submit(**kwargs):
+        nonlocal submit_count
+        submit_count += 1
+        if submit_count == 1:
+            return {
+                "platform": "leetcode",
+                "slug": kwargs["slug"],
+                "status": "Time limit exceeded",
+                "error_message": "Time limit exceeded on hidden test",
+                "submitted": True,
+            }
+        return {"platform": "leetcode", "slug": kwargs["slug"], "status": "Accepted", "submitted": True}
+
+    def _build(settings, effort=None):
+        class _FakeLLM:
+            async def ainvoke(self, messages):
+                llm_calls.append((effort, messages[1].content))
+                return SimpleNamespace(
+                    content=(
+                        "class Solution:\n"
+                        "    def solve(self, nums: List[int]) -> int:\n"
+                        "        return len(nums)\n"
+                    ),
+                    usage_metadata={"input_tokens": 100, "output_tokens": 30, "total_tokens": 130},
+                )
+
+        return _FakeLLM()
+
+    settings = Settings(groq_api_key="dummy-key", leetcode_session="s", leetcode_csrftoken="c", dry_run=False)
+    monkeypatch.setattr(leetcode_client, "fetch_daily_problem", _lc_fetch)
+    monkeypatch.setattr(leetcode_client, "submit_solution", _fake_submit)
+    monkeypatch.setattr(agent, "build_llm", _build)
+    monkeypatch.setattr("ptod_agent.tools.leetcode.get_settings", lambda: settings)
+
+    token = dry_run_override.set(False)
+    try:
+        res = await agent.run_potd_agent_async(settings, ["leetcode"])
+    finally:
+        dry_run_override.reset(token)
+
+    item = res["results"][0]
+    assert [c[0] for c in llm_calls] == ["low", "medium"]
+    assert "Time limit exceeded" in llm_calls[1][1]
+    assert "optimization hint" in llm_calls[1][1].lower()
+    assert item["status"] == "Accepted"
+    assert item["reasoning_effort"] == "medium"
+    assert len(item["attempts"]) == 2
+    assert item["usage"] == {"input_tokens": 200, "output_tokens": 60, "total_tokens": 260}
+
+
+@pytest.mark.anyio
+async def test_agent_escalation_stops_on_auth_expired(monkeypatch):
+    efforts = []
+
+    async def _lc_fetch(timeout: float = 30.0):
+        return {
+            "platform": "leetcode",
+            "title": "Two Sum",
+            "slug": "two-sum",
+            "question_id": "1",
+            "starter_code": "class Solution:\n    pass\n",
+            "statement": "Find two indices.",
+        }
+
+    async def _fake_submit(**kwargs):
+        return {"platform": "leetcode", "slug": kwargs["slug"], "status": "auth_expired", "submitted": False}
+
+    def _build(settings, effort=None):
+        efforts.append(effort)
+
+        class _FakeLLM:
+            async def ainvoke(self, messages):
+                return SimpleNamespace(content="class Solution:\n    pass\n")
+
+        return _FakeLLM()
+
+    settings = Settings(groq_api_key="dummy-key", leetcode_session="s", leetcode_csrftoken="c", dry_run=False)
+    monkeypatch.setattr(leetcode_client, "fetch_daily_problem", _lc_fetch)
+    monkeypatch.setattr(leetcode_client, "submit_solution", _fake_submit)
+    monkeypatch.setattr(agent, "build_llm", _build)
+    monkeypatch.setattr("ptod_agent.tools.leetcode.get_settings", lambda: settings)
+
+    token = dry_run_override.set(False)
+    try:
+        res = await agent.run_potd_agent_async(settings, ["leetcode"])
+    finally:
+        dry_run_override.reset(token)
+
+    item = res["results"][0]
+    assert efforts == ["low"]
+    assert item["status"] == "auth_expired"
+    assert len(item["attempts"]) == 1
+
+
+@pytest.mark.anyio
+async def test_agent_escalation_smoke_failure_skips_submit_and_retries(monkeypatch):
+    efforts = []
+    submit_calls = 0
+
+    async def _lc_fetch(timeout: float = 30.0):
+        return {
+            "platform": "leetcode",
+            "title": "Smoke Case",
+            "slug": "smoke-case",
+            "question_id": "5",
+            "starter_code": "class Solution:\n    def solve(self):\n",
+            "statement": "Test smoke escalation.",
+        }
+
+    async def _fake_submit(**kwargs):
+        nonlocal submit_calls
+        submit_calls += 1
+        return {"platform": "leetcode", "slug": kwargs["slug"], "status": "Accepted", "submitted": True}
+
+    def _build(settings, effort=None):
+        class _FakeLLM:
+            async def ainvoke(self, messages):
+                efforts.append(effort)
+                if effort == "low":
+                    return SimpleNamespace(content="raise RuntimeError('bad import')\n")
+                return SimpleNamespace(content="class Solution:\n    def solve(self):\n        return 1\n")
+
+        return _FakeLLM()
+
+    settings = Settings(groq_api_key="dummy-key", leetcode_session="s", leetcode_csrftoken="c", dry_run=False)
+    monkeypatch.setattr(leetcode_client, "fetch_daily_problem", _lc_fetch)
+    monkeypatch.setattr(leetcode_client, "submit_solution", _fake_submit)
+    monkeypatch.setattr(agent, "build_llm", _build)
+    monkeypatch.setattr("ptod_agent.tools.leetcode.get_settings", lambda: settings)
+
+    token = dry_run_override.set(False)
+    try:
+        res = await agent.run_potd_agent_async(settings, ["leetcode"])
+    finally:
+        dry_run_override.reset(token)
+
+    item = res["results"][0]
+    assert efforts == ["low", "medium"]
+    assert submit_calls == 1
+    assert item["status"] == "Accepted"
+    assert item["reasoning_effort"] == "medium"
+    assert [a["status"] for a in item["attempts"]] == ["smoke_test_failed", "Accepted"]
