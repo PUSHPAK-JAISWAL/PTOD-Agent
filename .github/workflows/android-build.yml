@@ -1,0 +1,193 @@
+name: Build & Release Android APK
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "mobile/**"
+      - ".github/workflows/android-build.yml"
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Optional explicit release tag (e.g. v1.0.1)"
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+env:
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
+
+concurrency:
+  group: android-release-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-android:
+    name: Build & Release Android APK (ubuntu-latest)
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v5
+
+      - name: Compute version
+        id: ver
+        run: |
+          RUN_NUM=${{ github.run_number }}
+          if [[ "${{ github.event_name }}" == "workflow_dispatch" && -n "${{ inputs.release_tag }}" ]]; then
+            RAW="${{ inputs.release_tag }}"
+            VERSION="${RAW#v}"
+          else
+            MAJOR=$(( 1 + RUN_NUM / 100 ))
+            MINOR=$(( (RUN_NUM / 10) % 10 ))
+            PATCH=$(( RUN_NUM % 10 ))
+            VERSION="${MAJOR}.${MINOR}.${PATCH}"
+          fi
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "tag=v${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "version_code=${RUN_NUM}" >> "$GITHUB_OUTPUT"
+          echo "Android target: v${VERSION} (versionCode=${RUN_NUM})"
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v5
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: mobile/package-lock.json
+
+      - name: Setup Java 17
+        uses: actions/setup-java@v5
+        with:
+          distribution: "temurin"
+          java-version: "17"
+
+      - name: Cache Gradle & Android build caches
+        uses: actions/cache@v5
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+            ~/.android/build-cache
+          key: gradle-android-${{ runner.os }}-${{ hashFiles('mobile/package-lock.json') }}
+          restore-keys: |
+            gradle-android-${{ runner.os }}-
+
+      - name: Install mobile dependencies
+        working-directory: mobile
+        run: npm ci
+
+      - name: Stamp app version in app.json
+        working-directory: mobile
+        env:
+          APP_VERSION: ${{ steps.ver.outputs.version }}
+          APP_VERSION_CODE: ${{ steps.ver.outputs.version_code }}
+        run: |
+          node -e '
+            const fs = require("node:fs");
+            const cfg = JSON.parse(fs.readFileSync("app.json", "utf8"));
+            cfg.expo.version = process.env.APP_VERSION;
+            cfg.expo.android.versionCode = Number(process.env.APP_VERSION_CODE) || 1;
+            fs.writeFileSync("app.json", JSON.stringify(cfg, null, 2) + "\n");
+          '
+
+      - name: Typecheck mobile app
+        working-directory: mobile
+        run: npm run typecheck
+
+      - name: Prepare optional release keystore
+        id: keystore
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+        run: |
+          if [ -n "${ANDROID_KEYSTORE_BASE64}" ]; then
+            echo "${ANDROID_KEYSTORE_BASE64}" | base64 -d > "$RUNNER_TEMP/release.keystore"
+            echo "path=$RUNNER_TEMP/release.keystore" >> "$GITHUB_OUTPUT"
+            echo "Using repository signing keystore secret."
+          else
+            echo "path=" >> "$GITHUB_OUTPUT"
+            echo "No ANDROID_KEYSTORE_BASE64 secret set — using deterministic debug keystore."
+          fi
+
+      - name: Generate Android project (Expo prebuild)
+        working-directory: mobile
+        run: npx expo prebuild --platform android --non-interactive --no-install
+
+      - name: Build Android Release APK (arm64-v8a)
+        working-directory: mobile/android
+        env:
+          ANDROID_KEYSTORE_PATH: ${{ steps.keystore.outputs.path }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEYSTORE_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          chmod +x gradlew
+          ./gradlew assembleRelease -PreactNativeArchitectures=arm64-v8a --no-daemon --stacktrace
+
+      - name: Stage & publish Android APK to GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.ver.outputs.tag }}
+          VERSION: ${{ steps.ver.outputs.version }}
+          VERSION_CODE: ${{ steps.ver.outputs.version_code }}
+          REPO: ${{ github.repository }}
+          SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          mkdir -p release-android
+          APK_PATH=$(find mobile/android/app/build/outputs/apk/release -name "*.apk" | head -n 1)
+          if [ -z "$APK_PATH" ] || [ ! -f "$APK_PATH" ]; then
+            echo "Error: APK not found under mobile/android/app/build/outputs/apk/release"
+            exit 1
+          fi
+          cp "$APK_PATH" release-android/PTODAgent-android.apk
+          cp "$APK_PATH" "release-android/PTODAgent-android-${TAG}.apk"
+
+          node -e '
+            const fs = require("node:fs");
+            const tag = process.env.TAG;
+            const repo = process.env.REPO;
+            const manifest = {
+              tag,
+              version: process.env.VERSION,
+              versionCode: Number(process.env.VERSION_CODE) || 1,
+              publishedAt: new Date().toISOString(),
+              apkUrl: `https://github.com/${repo}/releases/download/${tag}/PTODAgent-android.apk`,
+              versionedApkUrl: `https://github.com/${repo}/releases/download/${tag}/PTODAgent-android-${tag}.apk`
+            };
+            fs.writeFileSync("release-android/update-manifest.json", JSON.stringify(manifest, null, 2) + "\n");
+          '
+          ls -lh release-android/
+
+          cat > release-notes.md <<EOF
+          ## PTOD Agent Mobile (${TAG})
+
+          Built automatically from commit \`${SHA}\` (Build #${VERSION_CODE}).
+
+          ### Downloads
+          - **Android APK (arm64-v8a)**: [\`PTODAgent-android.apk\`](https://github.com/${REPO}/releases/download/${TAG}/PTODAgent-android.apk)
+          - **Android Versioned APK**: [\`PTODAgent-android-${TAG}.apk\`](https://github.com/${REPO}/releases/download/${TAG}/PTODAgent-android-${TAG}.apk)
+          - **Update Metadata**: [\`update-manifest.json\`](https://github.com/${REPO}/releases/download/${TAG}/update-manifest.json)
+          EOF
+
+          if gh release view "${TAG}" --repo "${REPO}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" \
+              release-android/PTODAgent-android.apk \
+              "release-android/PTODAgent-android-${TAG}.apk" \
+              release-android/update-manifest.json \
+              --clobber --repo "${REPO}"
+            gh release edit "${TAG}" \
+              --title "PTOD Agent Mobile ${TAG}" \
+              --notes-file release-notes.md \
+              --latest --repo "${REPO}"
+          else
+            gh release create "${TAG}" \
+              release-android/PTODAgent-android.apk \
+              "release-android/PTODAgent-android-${TAG}.apk" \
+              release-android/update-manifest.json \
+              --title "PTOD Agent Mobile ${TAG}" \
+              --notes-file release-notes.md \
+              --target "${SHA}" \
+              --latest --repo "${REPO}"
+          fi

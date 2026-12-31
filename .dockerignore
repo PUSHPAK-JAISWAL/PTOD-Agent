@@ -4,6 +4,7 @@
 .env
 .env.*
 worker
+mobile
 tests
 __pycache__
 *.py[cod]

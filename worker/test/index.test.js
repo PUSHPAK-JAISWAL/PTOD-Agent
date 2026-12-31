@@ -7,6 +7,7 @@ import worker, {
   WINDOW_DURATION_MS,
   getIstParts,
   randomTargetMs,
+  summarizeRunBody,
   toIstString,
 } from "../src/index.js";
 
@@ -287,8 +288,47 @@ describe("ptod-agent Cloudflare Worker", () => {
       assert.equal(finalRecord.httpStatus, 200);
       assert.ok(finalRecord.triggeredAt);
       assert.ok(finalRecord.finishedAt);
-      assert.equal(finalRecord.detail, JSON.stringify({ dry_run: true, results: [] }));
+      assert.equal(finalRecord.detail, "");
+      assert.equal(finalRecord.dryRun, true);
+      assert.deepEqual(finalRecord.platforms, []);
+      assert.deepEqual(finalRecord.alerts, []);
       assert.equal(env.POTD_KV.optionsByKey.get("schedule:2026-12-31").expirationTtl, KV_TTL_SECONDS);
+    });
+
+    it("summarizeRunBody extracts platform alerts and actionRequired safely", () => {
+      const summary = summarizeRunBody(
+        JSON.stringify({
+          dry_run: false,
+          elapsed_ms: 4200,
+          results: [
+            {
+              platform: "leetcode",
+              title: "Two Sum",
+              slug: "two-sum",
+              status: "Accepted",
+              submit: { status: "Accepted", code: "HIDDEN_CODE" },
+            },
+            {
+              platform: "gfg",
+              title: "Card Rotation",
+              slug: "card-rotation5834",
+              status: "auth_expired",
+              submit: {
+                status: "auth_expired",
+                action_required: "Refresh GFG_COOKIE via update_tokens.py",
+              },
+            },
+          ],
+        }),
+      );
+      assert.equal(summary.dryRun, false);
+      assert.equal(summary.elapsedMs, 4200);
+      assert.equal(summary.platforms.length, 2);
+      assert.equal(summary.alerts.length, 1);
+      assert.equal(summary.alerts[0].platform, "gfg");
+      assert.equal(summary.alerts[0].needsAttention, true);
+      assert.match(summary.alerts[0].actionRequired, /GFG_COOKIE/);
+      assert.equal(JSON.stringify(summary).includes("HIDDEN_CODE"), false);
     });
 
     it("does not re-trigger when status is already triggered or done", async () => {

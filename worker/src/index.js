@@ -23,12 +23,56 @@ function toIstString(epochMs) {
   return new Date(epochMs + IST_OFFSET_MS).toISOString().replace("T", " ").slice(0, 19) + " IST";
 }
 
+const ALERT_STATUSES = new Set([
+  "auth_expired",
+  "blocked_by_challenge",
+  "missing_credentials",
+  "missing_problem_id",
+  "syntax_error",
+  "smoke_test_failed",
+  "error",
+]);
+
+function summarizeRunBody(bodyText) {
+  try {
+    const parsed = JSON.parse(bodyText);
+    const list = Array.isArray(parsed?.result?.results)
+      ? parsed.result.results
+      : Array.isArray(parsed?.results)
+        ? parsed.results
+        : [];
+    const platforms = list.map((item) => {
+      const submit = item?.submit || {};
+      const status = String(item?.status || submit?.status || "unknown");
+      const actionRequired = submit?.action_required || item?.error || item?.syntax_error || "";
+      return {
+        platform: String(item?.platform || ""),
+        title: String(item?.title || ""),
+        slug: String(item?.slug || ""),
+        status,
+        needsAttention: ALERT_STATUSES.has(status),
+        actionRequired: String(actionRequired).slice(0, 240),
+      };
+    });
+    return {
+      dryRun: typeof parsed?.dry_run === "boolean" ? parsed.dry_run : null,
+      elapsedMs: typeof parsed?.elapsed_ms === "number" ? parsed.elapsed_ms : null,
+      platforms,
+      alerts: platforms.filter((p) => p.needsAttention),
+    };
+  } catch {
+    return { dryRun: null, elapsedMs: null, platforms: [], alerts: [] };
+  }
+}
+
 export {
+  ALERT_STATUSES,
   IST_OFFSET_MS,
   KV_TTL_SECONDS,
   WINDOW_DURATION_MS,
   getIstParts,
   randomTargetMs,
+  summarizeRunBody,
   toIstString,
 };
 
@@ -68,12 +112,14 @@ async function wakeAndTrigger(env, kvKey, record) {
     });
 
     const bodyText = await resp.text();
+    const summary = resp.ok ? summarizeRunBody(bodyText) : { dryRun: null, elapsedMs: null, platforms: [], alerts: [] };
     const updated = {
       ...record,
       status: resp.ok ? "done" : "failed",
       httpStatus: resp.status,
       finishedAt: new Date().toISOString(),
-      detail: bodyText.slice(0, 500),
+      ...summary,
+      detail: resp.ok ? "" : bodyText.slice(0, 500),
     };
     await env.POTD_KV.put(kvKey, JSON.stringify(updated), { expirationTtl: KV_TTL_SECONDS });
     return updated;

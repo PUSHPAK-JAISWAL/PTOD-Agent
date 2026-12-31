@@ -10,4 +10,4 @@ binding = "POTD_KV"
 id = "REPLACE_WITH_YOUR_KV_NAMESPACE_ID"
 
 [vars]
-RENDER_URL = "https://your-ptod-agent.onrender.com"
+RENDER_URL = "https://ptod-agent.onrender.com"
