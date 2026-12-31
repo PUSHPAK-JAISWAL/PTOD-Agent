@@ -8,6 +8,8 @@ from ptod_agent.runtime import compact_text, extract_python_code, parse_effort_l
 
 SYSTEM_PROMPT = (
     "Solve the coding problem in Python matching the starter signature. "
+    "Choose the optimal time and space complexity for the constraints "
+    "(avoid O(n^2) when a faster O(n log n) or O(n) approach exists). "
     "Output only valid Python code with minimal comments. No prose."
 )
 
@@ -23,8 +25,8 @@ NON_RETRYABLE_STATUSES = {
 
 EFFORT_MIN_COMPLETION_TOKENS = {
     "low": 0,
-    "medium": 3072,
-    "high": 4096,
+    "medium": 3584,
+    "high": 6144,
 }
 
 RETRY_IN_RE = re.compile(r"try again in\s+(?:(\d+)m)?(\d+(?:\.\d+)?)(ms|s)", re.IGNORECASE)
@@ -187,7 +189,10 @@ async def run_potd_agent_async(settings: Settings, platforms: list[str]) -> dict
                         if isinstance(smoke_res, dict)
                         else "Smoke test failed"
                     )
-                    last_verdict = f"smoke_test_failed: {last_error}"
+                    if last_verdict and "time limit" in last_verdict.lower():
+                        last_verdict = f"{last_verdict}; latest attempt smoke_test_failed: {last_error}"
+                    else:
+                        last_verdict = f"smoke_test_failed: {last_error}"
                     attempts.append(
                         _make_attempt(effort, last_status, attempt_started, usage)
                     )
