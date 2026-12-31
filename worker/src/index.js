@@ -23,15 +23,45 @@ function toIstString(epochMs) {
   return new Date(epochMs + IST_OFFSET_MS).toISOString().replace("T", " ").slice(0, 19) + " IST";
 }
 
-const ALERT_STATUSES = new Set([
+const AUTH_STATUSES = new Set([
   "auth_expired",
   "blocked_by_challenge",
   "missing_credentials",
-  "missing_problem_id",
+]);
+
+const CODE_STATUSES = new Set([
   "syntax_error",
   "smoke_test_failed",
+  "submit_error",
+  "wrong answer",
+  "time limit exceeded",
+  "runtime error",
+  "compilation error",
+  "memory limit exceeded",
+  "output limit exceeded",
+  "constraint_failed",
+  "failed",
+]);
+
+const OK_STATUSES = new Set(["accepted", "dry_run", "correct"]);
+
+const ALERT_STATUSES = new Set([
+  ...AUTH_STATUSES,
+  "syntax_error",
+  "smoke_test_failed",
+  "missing_problem_id",
   "error",
 ]);
+
+function classifyStatus(rawStatus) {
+  const low = String(rawStatus || "").trim().toLowerCase();
+  if (AUTH_STATUSES.has(low)) return "auth";
+  if (OK_STATUSES.has(low)) return "ok";
+  if (CODE_STATUSES.has(low) || low.includes("time limit") || low.includes("wrong") || low.includes("error")) {
+    return "code";
+  }
+  return "system";
+}
 
 function summarizeRunBody(bodyText) {
   try {
@@ -44,32 +74,56 @@ function summarizeRunBody(bodyText) {
     const platforms = list.map((item) => {
       const submit = item?.submit || {};
       const status = String(item?.status || submit?.status || "unknown");
-      const actionRequired = submit?.action_required || item?.error || item?.syntax_error || "";
+      const category = classifyStatus(status);
+      const errorMessage = String(
+        submit?.error_message || item?.syntax_error || item?.error || "",
+      ).slice(0, 240);
+      const actionRequired = String(submit?.action_required || errorMessage || "").slice(0, 240);
       return {
         platform: String(item?.platform || ""),
         title: String(item?.title || ""),
         slug: String(item?.slug || ""),
         status,
-        needsAttention: ALERT_STATUSES.has(status),
-        actionRequired: String(actionRequired).slice(0, 240),
+        category,
+        needsAttention: category !== "ok",
+        actionRequired,
+        errorMessage,
+        reasoningEffort: String(item?.reasoning_effort || ""),
+        attemptsCount: Array.isArray(item?.attempts) ? item.attempts.length : 0,
+        passedTestCases:
+          typeof submit?.passed_test_cases === "number" ? submit.passed_test_cases : null,
+        totalTestCases:
+          typeof submit?.total_test_cases === "number" ? submit.total_test_cases : null,
       };
     });
     return {
       dryRun: typeof parsed?.dry_run === "boolean" ? parsed.dry_run : null,
       elapsedMs: typeof parsed?.elapsed_ms === "number" ? parsed.elapsed_ms : null,
       platforms,
+      authAlerts: platforms.filter((p) => p.category === "auth"),
+      codeFailures: platforms.filter((p) => p.category === "code"),
       alerts: platforms.filter((p) => p.needsAttention),
     };
   } catch {
-    return { dryRun: null, elapsedMs: null, platforms: [], alerts: [] };
+    return {
+      dryRun: null,
+      elapsedMs: null,
+      platforms: [],
+      authAlerts: [],
+      codeFailures: [],
+      alerts: [],
+    };
   }
 }
 
 export {
   ALERT_STATUSES,
+  AUTH_STATUSES,
+  CODE_STATUSES,
   IST_OFFSET_MS,
   KV_TTL_SECONDS,
   WINDOW_DURATION_MS,
+  classifyStatus,
   getIstParts,
   randomTargetMs,
   summarizeRunBody,
@@ -112,7 +166,9 @@ async function wakeAndTrigger(env, kvKey, record) {
     });
 
     const bodyText = await resp.text();
-    const summary = resp.ok ? summarizeRunBody(bodyText) : { dryRun: null, elapsedMs: null, platforms: [], alerts: [] };
+    const summary = resp.ok
+      ? summarizeRunBody(bodyText)
+      : { dryRun: null, elapsedMs: null, platforms: [], authAlerts: [], codeFailures: [], alerts: [] };
     const updated = {
       ...record,
       status: resp.ok ? "done" : "failed",

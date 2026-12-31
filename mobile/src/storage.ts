@@ -1,7 +1,7 @@
 import AsyncStorage from "@react-native-async-storage/async-storage";
 import * as SecureStore from "expo-secure-store";
 
-import { DEFAULT_RENDER_URL } from "./config";
+import { DEFAULT_RENDER_URL, DEFAULT_WORKER_URL } from "./config";
 import type { AppSettings } from "./types";
 
 const WORKER_URL_KEY = "ptod_worker_url";
@@ -16,7 +16,7 @@ export async function loadSettings(): Promise<AppSettings> {
     SecureStore.getItemAsync(AGENT_SECRET_KEY).catch(() => null),
   ]);
   return {
-    workerUrl: workerUrl || "",
+    workerUrl: workerUrl || DEFAULT_WORKER_URL,
     renderUrl: renderUrl || DEFAULT_RENDER_URL,
     agentSecret: agentSecret || "",
   };
@@ -24,7 +24,10 @@ export async function loadSettings(): Promise<AppSettings> {
 
 export async function saveSettings(settings: AppSettings): Promise<void> {
   await Promise.all([
-    AsyncStorage.setItem(WORKER_URL_KEY, settings.workerUrl.trim().replace(/\/$/, "")),
+    AsyncStorage.setItem(
+      WORKER_URL_KEY,
+      (settings.workerUrl.trim() || DEFAULT_WORKER_URL).replace(/\/$/, ""),
+    ),
     AsyncStorage.setItem(
       RENDER_URL_KEY,
       (settings.renderUrl.trim() || DEFAULT_RENDER_URL).replace(/\/$/, ""),

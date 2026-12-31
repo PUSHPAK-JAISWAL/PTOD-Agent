@@ -70,7 +70,7 @@ jobs:
             ~/.gradle/caches
             ~/.gradle/wrapper
             ~/.android/build-cache
-          key: gradle-android-${{ runner.os }}-${{ hashFiles('mobile/package-lock.json') }}
+          key: gradle-android-${{ runner.os }}-${{ hashFiles('mobile/package-lock.json', 'mobile/plugins/**') }}
           restore-keys: |
             gradle-android-${{ runner.os }}-
 

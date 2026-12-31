@@ -22,7 +22,8 @@
       "backgroundColor": "#09090b",
       "permissions": [
         "android.permission.INTERNET",
-        "android.permission.POST_NOTIFICATIONS"
+        "android.permission.POST_NOTIFICATIONS",
+        "android.permission.REQUEST_INSTALL_PACKAGES"
       ],
       "adaptiveIcon": {
         "backgroundColor": "#09090b",
@@ -39,8 +40,12 @@
           "color": "#0284c7"
         }
       ],
-      "expo-secure-store"
+      "expo-secure-store",
+      "./plugins/withInAppUpdater.js"
     ],
+    "extra": {
+      "githubRepo": "PUSHPAK-JAISWAL/PTOD-Agent"
+    },
     "web": {
       "favicon": "./assets/favicon.png"
     }

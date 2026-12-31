@@ -1,4 +1,5 @@
 export const DEFAULT_RENDER_URL = "https://ptod-agent.onrender.com";
+export const DEFAULT_WORKER_URL = "https://ptod-agent-scheduler.pushpakmjaiswal.workers.dev";
 
 export const PLATFORM_META: Record<
   string,

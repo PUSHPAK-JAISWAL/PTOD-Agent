@@ -7,7 +7,7 @@ crons = ["*/15 0-6,18-23 * * *"]
 
 [[kv_namespaces]]
 binding = "POTD_KV"
-id = "REPLACE_WITH_YOUR_KV_NAMESPACE_ID"
+id = "b34693c0c5874ba7a720844af8649379"
 
 [vars]
 RENDER_URL = "https://ptod-agent.onrender.com"

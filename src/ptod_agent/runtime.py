@@ -8,7 +8,9 @@ from bs4 import BeautifulSoup
 dry_run_override: ContextVar[bool | None] = ContextVar("dry_run_override", default=None)
 
 FENCED_CODE_RE = re.compile(r"```([a-zA-Z0-9_+-]*)[ \t]*\r?\n(.*?)```", re.DOTALL)
-ALERT_STATUSES = {"auth_expired", "blocked_by_challenge", "missing_credentials", "syntax_error", "error"}
+AUTH_ALERT_STATUSES = {"auth_expired", "blocked_by_challenge", "missing_credentials"}
+ALERT_STATUSES = AUTH_ALERT_STATUSES | {"syntax_error", "smoke_test_failed", "error"}
+OK_STATUSES = {"accepted", "dry_run", "correct"}
 REFRESH_TOKENS_HINT = "Update tokens: uv run python scripts/update_tokens.py --sync-render"
 VALID_REASONING_EFFORTS = ("low", "medium", "high")
 
@@ -89,9 +91,19 @@ async def send_notification(webhook_url: str, results: list[dict], dry_run: bool
     if not url:
         return False
 
-    has_alert = any(str(item.get("status") or "") in ALERT_STATUSES for item in results)
+    has_auth_alert = any(str(item.get("status") or "").lower() in AUTH_ALERT_STATUSES for item in results)
+    has_code_fail = any(
+        str(item.get("status") or "").lower() not in OK_STATUSES
+        and str(item.get("status") or "").lower() not in AUTH_ALERT_STATUSES
+        for item in results
+    )
     mode = "dry_run" if dry_run else "live"
-    prefix = "[ALERT] " if has_alert else ""
+    if has_auth_alert:
+        prefix = "[ALERT] "
+    elif has_code_fail:
+        prefix = "[CODE FAIL] "
+    else:
+        prefix = ""
     lines = [f"{prefix}PTOD-Agent run ({mode}): {len(results)} platform(s)"]
 
     for item in results:
@@ -99,11 +111,12 @@ async def send_notification(webhook_url: str, results: list[dict], dry_run: bool
         slug = str(item.get("slug") or item.get("title") or "-")
         status = str(item.get("status") or "unknown")
         line = f"- {platform} ({slug}): {status}"
-        if status in ALERT_STATUSES:
+        if status.lower() not in OK_STATUSES:
             submit = item.get("submit") if isinstance(item.get("submit"), dict) else {}
             detail = (
                 item.get("action_required")
                 or submit.get("action_required")
+                or submit.get("error_message")
                 or item.get("syntax_error")
                 or item.get("error")
                 or ""
@@ -112,7 +125,7 @@ async def send_notification(webhook_url: str, results: list[dict], dry_run: bool
                 line += f" | {compact_text(str(detail), 180)}"
         lines.append(line)
 
-    if has_alert:
+    if has_auth_alert:
         lines.append(REFRESH_TOKENS_HINT)
 
     content = "\n".join(lines)[:1900]

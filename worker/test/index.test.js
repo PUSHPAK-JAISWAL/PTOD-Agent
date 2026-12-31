@@ -324,11 +324,43 @@ describe("ptod-agent Cloudflare Worker", () => {
       assert.equal(summary.dryRun, false);
       assert.equal(summary.elapsedMs, 4200);
       assert.equal(summary.platforms.length, 2);
+      assert.equal(summary.authAlerts.length, 1);
+      assert.equal(summary.codeFailures.length, 0);
       assert.equal(summary.alerts.length, 1);
       assert.equal(summary.alerts[0].platform, "gfg");
+      assert.equal(summary.alerts[0].category, "auth");
       assert.equal(summary.alerts[0].needsAttention, true);
       assert.match(summary.alerts[0].actionRequired, /GFG_COOKIE/);
       assert.equal(JSON.stringify(summary).includes("HIDDEN_CODE"), false);
+
+      const withCodeFail = summarizeRunBody(
+        JSON.stringify({
+          dry_run: false,
+          results: [
+            {
+              platform: "gfg",
+              title: "Initial Arrangement of Cards",
+              slug: "card-rotation5834",
+              status: "Time limit exceeded",
+              reasoning_effort: "high",
+              attempts: [{ effort: "low" }, { effort: "medium" }, { effort: "high" }],
+              submit: {
+                status: "Time limit exceeded",
+                error_message: "Time limit exceeded",
+                passed_test_cases: 914,
+                total_test_cases: 1068,
+              },
+            },
+          ],
+        }),
+      );
+      assert.equal(withCodeFail.authAlerts.length, 0);
+      assert.equal(withCodeFail.codeFailures.length, 1);
+      assert.equal(withCodeFail.codeFailures[0].category, "code");
+      assert.equal(withCodeFail.codeFailures[0].passedTestCases, 914);
+      assert.equal(withCodeFail.codeFailures[0].totalTestCases, 1068);
+      assert.equal(withCodeFail.codeFailures[0].attemptsCount, 3);
+      assert.equal(withCodeFail.codeFailures[0].reasoningEffort, "high");
     });
 
     it("does not re-trigger when status is already triggered or done", async () => {

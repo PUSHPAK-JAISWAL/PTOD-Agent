@@ -15,9 +15,16 @@ import {
 import { SafeAreaProvider, SafeAreaView } from "react-native-safe-area-context";
 
 import { checkRenderHealth, fetchWorkerStatus, triggerWorkerRun } from "./src/api";
-import { DEFAULT_RENDER_URL, PLATFORM_META, PLATFORM_ORDER, statusColor } from "./src/config";
+import {
+  DEFAULT_RENDER_URL,
+  DEFAULT_WORKER_URL,
+  PLATFORM_META,
+  PLATFORM_ORDER,
+  statusColor,
+} from "./src/config";
 import {
   ensureNotificationPermissions,
+  sendCodeFailureNotification,
   sendTestNotification,
   sendTokenExpiryNotification,
 } from "./src/notifications";
@@ -27,11 +34,18 @@ import {
   saveSettings,
   setLastAlertSignature,
 } from "./src/storage";
-import type { AppSettings, PlatformStatus, WorkerStatus } from "./src/types";
+import type { AppReleaseInfo, AppSettings, PlatformStatus, WorkerStatus } from "./src/types";
+import { UpdateModal } from "./src/UpdateModal";
+import {
+  checkLatestRelease,
+  getInstalledVersion,
+  notifyUpdateAvailable,
+  snoozeReleaseTag,
+} from "./src/updater";
 
 function Dashboard() {
   const [settings, setSettings] = useState<AppSettings>({
-    workerUrl: "",
+    workerUrl: DEFAULT_WORKER_URL,
     renderUrl: DEFAULT_RENDER_URL,
     agentSecret: "",
   });
@@ -42,6 +56,29 @@ function Dashboard() {
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
   const [triggering, setTriggering] = useState(false);
+  const [checkingUpdate, setCheckingUpdate] = useState(false);
+  const [availableRelease, setAvailableRelease] = useState<AppReleaseInfo | null>(null);
+  const [showUpdateModal, setShowUpdateModal] = useState(false);
+
+  const checkForUpdates = useCallback(async (manual = false) => {
+    setCheckingUpdate(true);
+    try {
+      const release = await checkLatestRelease({ ignoreSnooze: manual });
+      if (release?.isNewer) {
+        setAvailableRelease(release);
+        setShowUpdateModal(true);
+        if (!manual) await notifyUpdateAvailable(release);
+      } else if (manual) {
+        Alert.alert("Up to Date", `You're already running v${getInstalledVersion()}.`);
+      }
+    } catch (err) {
+      if (manual) {
+        Alert.alert("Update Check Failed", err instanceof Error ? err.message : String(err));
+      }
+    } finally {
+      setCheckingUpdate(false);
+    }
+  }, []);
 
   const refresh = useCallback(async (cfg: AppSettings, notifyOnAlert = true) => {
     setError("");
@@ -63,15 +100,26 @@ function Dashboard() {
     const health = await healthPromise;
     setRenderHealth(health);
 
-    if (notifyOnAlert && statusData?.alerts && statusData.alerts.length > 0) {
-      const sig = JSON.stringify({
-        date: statusData.date,
-        alerts: statusData.alerts.map((a) => `${a.platform}:${a.status}`),
-      });
-      const prevSig = await getLastAlertSignature();
-      if (sig !== prevSig) {
-        await sendTokenExpiryNotification(statusData.alerts);
-        await setLastAlertSignature(sig);
+    if (notifyOnAlert && statusData) {
+      const authAlerts =
+        statusData.authAlerts ??
+        (statusData.alerts || []).filter((a) => a.category === "auth" || a.status === "auth_expired");
+      const codeFailures =
+        statusData.codeFailures ??
+        (statusData.alerts || []).filter((a) => a.category === "code");
+
+      if (authAlerts.length > 0 || codeFailures.length > 0) {
+        const sig = JSON.stringify({
+          date: statusData.date,
+          auth: authAlerts.map((a) => `${a.platform}:${a.status}`),
+          code: codeFailures.map((c) => `${c.platform}:${c.status}`),
+        });
+        const prevSig = await getLastAlertSignature();
+        if (sig !== prevSig) {
+          if (authAlerts.length > 0) await sendTokenExpiryNotification(authAlerts);
+          if (codeFailures.length > 0) await sendCodeFailureNotification(codeFailures);
+          await setLastAlertSignature(sig);
+        }
       }
     }
   }, []);
@@ -83,8 +131,9 @@ function Dashboard() {
       setSettings(loaded);
       await refresh(loaded, true);
       setLoading(false);
+      void checkForUpdates(false);
     })();
-  }, [refresh]);
+  }, [checkForUpdates, refresh]);
 
   const onRefresh = async () => {
     setRefreshing(true);
@@ -129,7 +178,12 @@ function Dashboard() {
   for (const item of workerStatus?.platforms || []) {
     byPlatform.set(item.platform, item);
   }
-  const activeAlerts = workerStatus?.alerts || [];
+  const authAlerts =
+    workerStatus?.authAlerts ??
+    (workerStatus?.alerts || []).filter((a) => a.category === "auth" || a.status === "auth_expired");
+  const codeFailures =
+    workerStatus?.codeFailures ??
+    (workerStatus?.alerts || []).filter((a) => a.category === "code");
 
   return (
     <SafeAreaView style={styles.safe}>
@@ -141,7 +195,7 @@ function Dashboard() {
         <View style={styles.header}>
           <View>
             <Text style={styles.title}>PTOD Agent</Text>
-            <Text style={styles.subtitle}>Daily token & run monitor</Text>
+            <Text style={styles.subtitle}>v{getInstalledVersion()} • Daily token & code monitor</Text>
           </View>
           <View style={[styles.pill, { borderColor: statusColor(renderHealth) }]}>
             <View style={[styles.dot, { backgroundColor: statusColor(renderHealth) }]} />
@@ -149,14 +203,36 @@ function Dashboard() {
           </View>
         </View>
 
-        {activeAlerts.length > 0 && (
-          <View style={styles.alertBanner}>
-            <Text style={styles.alertTitle}>Action Required — Token / Run Alert</Text>
-            {activeAlerts.map((alert) => {
+        {authAlerts.length > 0 && (
+          <View style={styles.authBanner}>
+            <Text style={styles.authTitle}>Token Expired — Action Required</Text>
+            {authAlerts.map((alert) => {
               const meta = PLATFORM_META[alert.platform];
               return (
-                <Text key={alert.platform} style={styles.alertBody}>
+                <Text key={alert.platform} style={styles.authBody}>
                   • {meta?.label || alert.platform} ({alert.status}): refresh {meta?.envVars || "credentials"}.
+                </Text>
+              );
+            })}
+          </View>
+        )}
+
+        {codeFailures.length > 0 && (
+          <View style={styles.codeBanner}>
+            <Text style={styles.codeTitle}>Code Submission Failed</Text>
+            {codeFailures.map((fail) => {
+              const meta = PLATFORM_META[fail.platform];
+              const cases =
+                fail.passedTestCases != null && fail.totalTestCases != null
+                  ? ` (${fail.passedTestCases}/${fail.totalTestCases} cases)`
+                  : "";
+              const effort = fail.reasoningEffort ? ` [${fail.reasoningEffort}]` : "";
+              return (
+                <Text key={fail.platform} style={styles.codeBody}>
+                  • {meta?.label || fail.platform}: {fail.status}
+                  {cases}
+                  {effort}
+                  {fail.title ? ` — ${fail.title}` : ""}
                 </Text>
               );
             })}
@@ -193,8 +269,11 @@ function Dashboard() {
             <Pressable style={styles.btnGhost} onPress={onTestAlert}>
               <Text style={styles.btnGhostText}>Test Alert</Text>
             </Pressable>
+            <Pressable style={styles.btnGhost} onPress={() => void checkForUpdates(true)}>
+              <Text style={styles.btnGhostText}>{checkingUpdate ? "Checking…" : "Check Update"}</Text>
+            </Pressable>
             <Pressable style={styles.btnGhost} onPress={() => setShowSettings((v) => !v)}>
-              <Text style={styles.btnGhostText}>{showSettings ? "Hide Settings" : "Settings"}</Text>
+              <Text style={styles.btnGhostText}>{showSettings ? "Hide" : "Settings"}</Text>
             </Pressable>
           </View>
         </View>
@@ -244,7 +323,16 @@ function Dashboard() {
           const meta = PLATFORM_META[key];
           const item = byPlatform.get(key);
           const status = item?.status || "waiting";
-          const color = statusColor(status);
+          const color =
+            item?.category === "code"
+              ? "#f59e0b"
+              : item?.category === "auth"
+                ? "#ef4444"
+                : statusColor(status);
+          const cases =
+            item?.passedTestCases != null && item?.totalTestCases != null
+              ? `${item.passedTestCases}/${item.totalTestCases} test cases`
+              : "";
           return (
             <View key={key} style={styles.card}>
               <View style={styles.platformHeader}>
@@ -254,9 +342,20 @@ function Dashboard() {
                 </View>
               </View>
               {item?.title ? <Text style={styles.problemTitle}>{item.title}</Text> : null}
+              {cases || item?.reasoningEffort ? (
+                <Text style={styles.meta}>
+                  {[
+                    cases,
+                    item?.reasoningEffort ? `effort: ${item.reasoningEffort}` : "",
+                    item?.attemptsCount ? `${item.attemptsCount} attempt(s)` : "",
+                  ]
+                    .filter(Boolean)
+                    .join(" • ")}
+                </Text>
+              ) : null}
               <Text style={styles.meta}>Env var: {meta.envVars}</Text>
               <Text style={styles.hint}>
-                {item?.needsAttention ? item.actionRequired || meta.hint : meta.hint}
+                {item?.needsAttention ? item.actionRequired || item.errorMessage || meta.hint : meta.hint}
               </Text>
               <Pressable style={styles.copyBtn} onPress={() => onCopyCommand(meta.command)}>
                 <Text style={styles.copyText}>Copy Refresh Command</Text>
@@ -265,6 +364,16 @@ function Dashboard() {
           );
         })}
       </ScrollView>
+
+      <UpdateModal
+        visible={showUpdateModal}
+        release={availableRelease}
+        onLater={() => {
+          if (availableRelease) void snoozeReleaseTag(availableRelease.tagName);
+          setShowUpdateModal(false);
+        }}
+        onDismiss={() => setShowUpdateModal(false)}
+      />
     </SafeAreaView>
   );
 }
@@ -282,13 +391,16 @@ const styles = StyleSheet.create({
   container: { padding: 16, gap: 12, paddingBottom: 32 },
   header: { flexDirection: "row", justifyContent: "space-between", alignItems: "center", marginBottom: 4 },
   title: { fontSize: 24, fontWeight: "700", color: "#fafafa" },
-  subtitle: { fontSize: 13, color: "#a1a1aa", marginTop: 2 },
+  subtitle: { fontSize: 12, color: "#a1a1aa", marginTop: 2 },
   pill: { flexDirection: "row", alignItems: "center", gap: 6, borderWidth: 1, borderRadius: 999, paddingHorizontal: 10, paddingVertical: 5 },
   dot: { width: 8, height: 8, borderRadius: 4 },
   pillText: { color: "#e4e4e7", fontSize: 12, fontWeight: "600" },
-  alertBanner: { backgroundColor: "#450a0a", borderColor: "#ef4444", borderWidth: 1, borderRadius: 12, padding: 14, gap: 4 },
-  alertTitle: { color: "#fecaca", fontWeight: "700", fontSize: 14 },
-  alertBody: { color: "#fee2e2", fontSize: 13 },
+  authBanner: { backgroundColor: "#450a0a", borderColor: "#ef4444", borderWidth: 1, borderRadius: 12, padding: 14, gap: 4 },
+  authTitle: { color: "#fecaca", fontWeight: "700", fontSize: 14 },
+  authBody: { color: "#fee2e2", fontSize: 13 },
+  codeBanner: { backgroundColor: "#451a03", borderColor: "#f59e0b", borderWidth: 1, borderRadius: 12, padding: 14, gap: 4 },
+  codeTitle: { color: "#fde68a", fontWeight: "700", fontSize: 14 },
+  codeBody: { color: "#fef3c7", fontSize: 13 },
   card: { backgroundColor: "#18181b", borderColor: "#27272a", borderWidth: 1, borderRadius: 14, padding: 14, gap: 8 },
   cardLabel: { color: "#a1a1aa", fontSize: 12, fontWeight: "600", textTransform: "uppercase" },
   cardValue: { color: "#fafafa", fontSize: 18, fontWeight: "700" },
