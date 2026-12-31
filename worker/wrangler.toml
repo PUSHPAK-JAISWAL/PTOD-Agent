@@ -11,3 +11,7 @@ id = "b34693c0c5874ba7a720844af8649379"
 
 [vars]
 RENDER_URL = "https://ptod-agent.onrender.com"
+
+[observability]
+enabled = true
+head_sampling_rate = 1

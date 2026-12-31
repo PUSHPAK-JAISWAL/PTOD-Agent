@@ -148,5 +148,28 @@ npx wrangler deploy
 ```
 
 Manual checks:
-- `GET <worker-url>/status`
-- `POST <worker-url>/trigger` with header `X-Agent-Secret: <AGENT_SECRET>`
+- `GET https://ptod-agent-scheduler.pushpakmjaiswal.workers.dev/status`
+- `POST https://ptod-agent-scheduler.pushpakmjaiswal.workers.dev/trigger` with header `X-Agent-Secret: <AGENT_SECRET>`
+- Live logs (Observability is enabled in `worker/wrangler.toml`): `cd worker && npx wrangler tail`
+
+## Quick Token Refresh Cheat Sheet (For Later)
+
+Tokens do **not** change on every submission — only refresh a platform when it expires or if you log out:
+
+| Platform | Env Variable(s) | Typical Lifetime | Fastest Refresh |
+| :--- | :--- | :--- | :--- |
+| **LeetCode** | `LEETCODE_SESSION`, `LEETCODE_CSRFTOKEN` | Weeks–months | DevTools → Application → Cookies → `uv run python scripts/update_tokens.py --sync-render --deploy` |
+| **GeeksforGeeks** | `GFG_COOKIE` (needs `oauthToken` + `gfguserName` + `csrftoken`) | ~90 days | Click Submit → DevTools Network → Copy `submit/compile/` as cURL → `uv run python scripts/import_curl.py --clipboard --sync-render --deploy` |
+| **takeUforward** | `TUF_COOKIE` (`TUF_TOKEN` is **not** needed) | 30 days (**Google Login**; avoid 1-day OTP) | Click Submit → DevTools Network → Copy `judge/submit` as cURL → `uv run python scripts/import_curl.py --clipboard --sync-render --deploy` |
+
+To push tokens straight from local `.env` to Render without re-pasting:
+```powershell
+uv run python scripts/update_tokens.py --from-env --sync-render --deploy
+```
+*(Requires `RENDER_API_KEY` and `RENDER_SERVICE_ID` in `.env`. Uses Render's safe per-key endpoint so unrelated env vars like `GROQ_API_KEY` and `AGENT_SECRET` are never wiped.)*
+
+## Android Monitor App (`mobile/`)
+
+- Built automatically via [.github/workflows/android-build.yml](.github/workflows/android-build.yml) and published to **GitHub Releases** as `PTODAgent-android.apk`.
+- Pre-configured with Render (`https://ptod-agent.onrender.com`) and Worker (`https://ptod-agent-scheduler.pushpakmjaiswal.workers.dev`).
+- Alerts separately on **Token Expired** (red) and **Code Submission Failed** (amber, with test cases & reasoning effort), includes one-tap **Copy Refresh Command**, and supports **in-app APK self-updates** from GitHub Releases.

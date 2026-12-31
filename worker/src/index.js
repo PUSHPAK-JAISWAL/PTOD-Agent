@@ -134,22 +134,32 @@ function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+function logEvent(event, meta = {}) {
+  console.log(JSON.stringify({ event, at: new Date().toISOString(), ...meta }));
+}
+
 async function wakeRender(baseUrl) {
   const healthUrl = `${baseUrl.replace(/\/$/, "")}/health`;
   for (let attempt = 1; attempt <= WAKE_MAX_ATTEMPTS; attempt++) {
     try {
       const resp = await fetch(healthUrl, { method: "GET" });
-      if (resp.ok) return true;
-    } catch {
-      // Retry while Render spins up.
+      if (resp.ok) {
+        logEvent("wake_ok", { attempt, httpStatus: resp.status });
+        return true;
+      }
+      logEvent("wake_retry", { attempt, httpStatus: resp.status });
+    } catch (err) {
+      logEvent("wake_retry", { attempt, error: err?.name || "fetch_error" });
     }
     await sleep(WAKE_INTERVAL_MS);
   }
+  logEvent("wake_failed", { attempts: WAKE_MAX_ATTEMPTS });
   return false;
 }
 
 async function wakeAndTrigger(env, kvKey, record) {
   try {
+    logEvent("run_start", { date: record.date, trigger: record.status });
     const awake = await wakeRender(env.RENDER_URL);
     if (!awake) {
       throw new Error("Render service did not respond healthy in time");
@@ -178,6 +188,13 @@ async function wakeAndTrigger(env, kvKey, record) {
       detail: resp.ok ? "" : bodyText.slice(0, 500),
     };
     await env.POTD_KV.put(kvKey, JSON.stringify(updated), { expirationTtl: KV_TTL_SECONDS });
+    logEvent(resp.ok ? "run_completed" : "run_failed", {
+      date: record.date,
+      httpStatus: resp.status,
+      elapsedMs: summary.elapsedMs,
+      authAlerts: summary.authAlerts.map((a) => `${a.platform}:${a.status}`),
+      codeFailures: summary.codeFailures.map((c) => `${c.platform}:${c.status}`),
+    });
     return updated;
   } catch (err) {
     const failed = {
@@ -187,6 +204,7 @@ async function wakeAndTrigger(env, kvKey, record) {
       error: String(err),
     };
     await env.POTD_KV.put(kvKey, JSON.stringify(failed), { expirationTtl: KV_TTL_SECONDS });
+    logEvent("run_error", { date: record.date, error: String(err).slice(0, 200) });
     return failed;
   }
 }
@@ -210,12 +228,17 @@ export default {
         status: "pending",
       };
       await env.POTD_KV.put(kvKey, JSON.stringify(record), { expirationTtl: KV_TTL_SECONDS });
+      logEvent("scheduled_created", { date, targetIst: record.targetIst });
     }
 
-    if (record.status !== "pending" || nowMs < record.targetEpochMs) return;
+    if (record.status !== "pending" || nowMs < record.targetEpochMs) {
+      logEvent("scheduled_skip", { date, status: record.status, targetIst: record.targetIst });
+      return;
+    }
 
     const triggered = { ...record, status: "triggered", triggeredAt: new Date().toISOString() };
     await env.POTD_KV.put(kvKey, JSON.stringify(triggered), { expirationTtl: KV_TTL_SECONDS });
+    logEvent("scheduled_triggered", { date, targetIst: record.targetIst });
     ctx.waitUntil(wakeAndTrigger(env, kvKey, triggered));
   },
 
@@ -235,6 +258,7 @@ export default {
         return Response.json({ error: "unauthorized" }, { status: 401 });
       }
       const record = { date, status: "manual_triggered", triggeredAt: new Date().toISOString() };
+      logEvent("manual_trigger", { date });
       ctx.waitUntil(wakeAndTrigger(env, kvKey, record));
       return Response.json({ ok: true, status: "triggered" }, { status: 202 });
     }
