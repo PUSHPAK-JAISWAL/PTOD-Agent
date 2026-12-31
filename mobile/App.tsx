@@ -1,9 +1,13 @@
 import * as Clipboard from "expo-clipboard";
+import { NavigationBar } from "expo-navigation-bar";
 import { StatusBar } from "expo-status-bar";
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   ActivityIndicator,
   Alert,
+  AppState,
+  Modal,
+  Platform,
   Pressable,
   RefreshControl,
   ScrollView,
@@ -14,7 +18,7 @@ import {
 } from "react-native";
 import { SafeAreaProvider, SafeAreaView } from "react-native-safe-area-context";
 
-import { checkRenderHealth, fetchWorkerStatus, triggerWorkerRun } from "./src/api";
+import { checkRenderHealth, fetchTokenHealth, fetchWorkerEvents, triggerWorkerRun } from "./src/api";
 import {
   DEFAULT_RENDER_URL,
   DEFAULT_WORKER_URL,
@@ -34,7 +38,15 @@ import {
   saveSettings,
   setLastAlertSignature,
 } from "./src/storage";
-import type { AppReleaseInfo, AppSettings, PlatformStatus, WorkerStatus } from "./src/types";
+import type {
+  AppReleaseInfo,
+  AppSettings,
+  PlatformStatus,
+  TokenHealth,
+  TokenState,
+  WorkerEvents,
+  WorkerStatus,
+} from "./src/types";
 import { UpdateModal } from "./src/UpdateModal";
 import {
   checkLatestRelease,
@@ -43,22 +55,95 @@ import {
   snoozeReleaseTag,
 } from "./src/updater";
 
+type Tab = "home" | "tokens" | "settings";
+
+function tokenColor(state: TokenState): string {
+  if (state === "valid") return "#22c55e";
+  if (state === "expired") return "#ef4444";
+  if (state === "missing") return "#f59e0b";
+  return "#71717a";
+}
+
+function tokenLabel(state: TokenState): string {
+  if (state === "valid") return "Valid";
+  if (state === "expired") return "Expired";
+  if (state === "missing") return "Missing";
+  if (state === "error") return "Error";
+  return "Unchecked";
+}
+
+function heroSummary(today: WorkerStatus | null): { title: string; sub: string; color: string } {
+  if (!today) return { title: "Connecting…", sub: "Fetching today's run state", color: "#38bdf8" };
+  const s = today.status;
+  const platforms = today.platforms || [];
+  const passed = platforms.filter((p) => p.category === "ok" || p.status.toLowerCase() === "accepted").length;
+  const authCount = (today.authAlerts || []).length;
+  const codeCount = (today.codeFailures || []).length;
+
+  if (s === "done") {
+    if (authCount > 0) {
+      return {
+        title: `${authCount} Token Expired`,
+        sub: `${passed}/${platforms.length || 3} passed today • Open Tokens tab to fix`,
+        color: "#ef4444",
+      };
+    }
+    if (codeCount > 0) {
+      return {
+        title: `${codeCount} Code Failed`,
+        sub: `${passed}/${platforms.length || 3} passed today • Tap a platform for details`,
+        color: "#f59e0b",
+      };
+    }
+    return {
+      title: `Done — ${passed}/${platforms.length || 3} Passed`,
+      sub: today.dryRun ? "Completed in dry-run mode" : "Today's POTDs submitted",
+      color: "#22c55e",
+    };
+  }
+  if (s === "triggered" || s === "manual_triggered") {
+    return { title: "Running Now…", sub: "Waking Render and solving POTDs", color: "#38bdf8" };
+  }
+  if (s === "pending") {
+    return {
+      title: "Scheduled Today",
+      sub: today.targetIst ? `Target: ${today.targetIst}` : "Waiting for daily window",
+      color: "#38bdf8",
+    };
+  }
+  if (s === "failed") {
+    return {
+      title: "Run Failed",
+      sub: today.detail?.slice(0, 80) || today.error?.slice(0, 80) || `HTTP ${today.httpStatus || "?"}`,
+      color: "#ef4444",
+    };
+  }
+  return { title: "Not Run Yet Today", sub: "Cron schedules daily between 12 AM–12 PM IST", color: "#a1a1aa" };
+}
+
 function Dashboard() {
+  const [tab, setTab] = useState<Tab>("home");
   const [settings, setSettings] = useState<AppSettings>({
     workerUrl: DEFAULT_WORKER_URL,
     renderUrl: DEFAULT_RENDER_URL,
     agentSecret: "",
   });
-  const [showSettings, setShowSettings] = useState(false);
+  const settingsRef = useRef(settings);
+  settingsRef.current = settings;
+
   const [renderHealth, setRenderHealth] = useState<"checking" | "online" | "offline">("checking");
-  const [workerStatus, setWorkerStatus] = useState<WorkerStatus | null>(null);
+  const [events, setEvents] = useState<WorkerEvents | null>(null);
+  const [tokenHealth, setTokenHealth] = useState<TokenHealth | null>(null);
+  const [selectedPlatform, setSelectedPlatform] = useState<PlatformStatus | null>(null);
   const [error, setError] = useState("");
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
+  const [checkingTokens, setCheckingTokens] = useState(false);
   const [triggering, setTriggering] = useState(false);
   const [checkingUpdate, setCheckingUpdate] = useState(false);
   const [availableRelease, setAvailableRelease] = useState<AppReleaseInfo | null>(null);
   const [showUpdateModal, setShowUpdateModal] = useState(false);
+  const [lastSyncText, setLastSyncText] = useState("");
 
   const checkForUpdates = useCallback(async (manual = false) => {
     setCheckingUpdate(true);
@@ -69,7 +154,7 @@ function Dashboard() {
         setShowUpdateModal(true);
         if (!manual) await notifyUpdateAvailable(release);
       } else if (manual) {
-        Alert.alert("Up to Date", `You're already running v${getInstalledVersion()}.`);
+        Alert.alert("Up to Date", `You're on v${getInstalledVersion()}.`);
       }
     } catch (err) {
       if (manual) {
@@ -80,48 +165,57 @@ function Dashboard() {
     }
   }, []);
 
-  const refresh = useCallback(async (cfg: AppSettings, notifyOnAlert = true) => {
+  const syncState = useCallback(async (cfg: AppSettings, notifyOnAlert = true) => {
     setError("");
-    setRenderHealth("checking");
     const healthPromise = checkRenderHealth(cfg.renderUrl);
 
-    let statusData: WorkerStatus | null = null;
-    if (cfg.workerUrl) {
-      try {
-        statusData = await fetchWorkerStatus(cfg.workerUrl);
-        setWorkerStatus(statusData);
-      } catch (err) {
-        setError(err instanceof Error ? err.message : String(err));
-      }
-    } else {
-      setShowSettings(true);
-    }
+    try {
+      const data = await fetchWorkerEvents(cfg.workerUrl);
+      setEvents(data);
+      if (data.tokenHealth) setTokenHealth(data.tokenHealth);
+      const now = new Date();
+      setLastSyncText(
+        `Synced ${String(now.getHours()).padStart(2, "0")}:${String(now.getMinutes()).padStart(2, "0")}`,
+      );
 
-    const health = await healthPromise;
-    setRenderHealth(health);
-
-    if (notifyOnAlert && statusData) {
-      const authAlerts =
-        statusData.authAlerts ??
-        (statusData.alerts || []).filter((a) => a.category === "auth" || a.status === "auth_expired");
-      const codeFailures =
-        statusData.codeFailures ??
-        (statusData.alerts || []).filter((a) => a.category === "code");
-
-      if (authAlerts.length > 0 || codeFailures.length > 0) {
-        const sig = JSON.stringify({
-          date: statusData.date,
-          auth: authAlerts.map((a) => `${a.platform}:${a.status}`),
-          code: codeFailures.map((c) => `${c.platform}:${c.status}`),
-        });
-        const prevSig = await getLastAlertSignature();
-        if (sig !== prevSig) {
-          if (authAlerts.length > 0) await sendTokenExpiryNotification(authAlerts);
-          if (codeFailures.length > 0) await sendCodeFailureNotification(codeFailures);
-          await setLastAlertSignature(sig);
+      if (notifyOnAlert) {
+        const authAlerts = data.today.authAlerts || [];
+        const codeFailures = data.today.codeFailures || [];
+        const expiredTokens = data.tokenHealth?.expired || [];
+        if (authAlerts.length > 0 || codeFailures.length > 0 || expiredTokens.length > 0) {
+          const sig = JSON.stringify({
+            rev: data.revision,
+            auth: authAlerts.map((a) => `${a.platform}:${a.status}`),
+            code: codeFailures.map((c) => `${c.platform}:${c.status}`),
+            exp: expiredTokens,
+          });
+          const prev = await getLastAlertSignature();
+          if (sig !== prev) {
+            if (authAlerts.length > 0) {
+              await sendTokenExpiryNotification(authAlerts);
+            } else if (expiredTokens.length > 0) {
+              await sendTokenExpiryNotification(
+                expiredTokens.map((p) => ({
+                  platform: p,
+                  title: "",
+                  slug: "",
+                  status: "auth_expired",
+                  category: "auth",
+                  needsAttention: true,
+                  actionRequired: "",
+                })),
+              );
+            }
+            if (codeFailures.length > 0) await sendCodeFailureNotification(codeFailures);
+            await setLastAlertSignature(sig);
+          }
         }
       }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
     }
+
+    setRenderHealth(await healthPromise);
   }, []);
 
   useEffect(() => {
@@ -129,37 +223,83 @@ function Dashboard() {
       await ensureNotificationPermissions();
       const loaded = await loadSettings();
       setSettings(loaded);
-      await refresh(loaded, true);
+      await syncState(loaded, true);
       setLoading(false);
       void checkForUpdates(false);
     })();
-  }, [checkForUpdates, refresh]);
+  }, [checkForUpdates, syncState]);
+
+  useEffect(() => {
+    const sub = AppState.addEventListener("change", (next) => {
+      if (next === "active") void syncState(settingsRef.current, true);
+    });
+    const timer = setInterval(() => {
+      if (AppState.currentState === "active") {
+        void syncState(settingsRef.current, true);
+      }
+    }, 30000);
+    return () => {
+      sub.remove();
+      clearInterval(timer);
+    };
+  }, [syncState]);
 
   const onRefresh = async () => {
     setRefreshing(true);
-    await refresh(settings, true);
+    await syncState(settings, true);
     setRefreshing(false);
   };
 
-  const onSave = async () => {
-    await saveSettings(settings);
-    setShowSettings(false);
-    setRefreshing(true);
-    await refresh(settings, true);
-    setRefreshing(false);
+  const onCheckTokens = async () => {
+    setCheckingTokens(true);
+    try {
+      const fresh = await fetchTokenHealth(settings.workerUrl, true);
+      setTokenHealth(fresh);
+      if (fresh.expired.length > 0) {
+        await sendTokenExpiryNotification(
+          fresh.expired.map((p) => ({
+            platform: p,
+            title: "",
+            slug: "",
+            status: "auth_expired",
+            category: "auth",
+            needsAttention: true,
+            actionRequired: "",
+          })),
+        );
+      }
+    } catch (err) {
+      Alert.alert("Token Check Failed", err instanceof Error ? err.message : String(err));
+    } finally {
+      setCheckingTokens(false);
+    }
   };
 
   const onTrigger = async () => {
+    if (!settings.agentSecret) {
+      setTab("settings");
+      Alert.alert("Agent Secret Needed", "Add your AGENT_SECRET in Settings to trigger runs manually.");
+      return;
+    }
     try {
       setTriggering(true);
       await triggerWorkerRun(settings.workerUrl, settings.agentSecret);
-      Alert.alert("Triggered", "Cloudflare Worker is waking Render and starting today's run.");
-      setTimeout(() => refresh(settings, true), 15000);
+      Alert.alert("Started", "Agent is waking Render and running today's POTDs.");
+      setTimeout(() => void syncState(settings, true), 5000);
+      setTimeout(() => void syncState(settings, true), 20000);
     } catch (err) {
-      Alert.alert("Trigger Failed", err instanceof Error ? err.message : String(err));
+      Alert.alert("Run Failed", err instanceof Error ? err.message : String(err));
     } finally {
       setTriggering(false);
     }
+  };
+
+  const onSaveSettings = async () => {
+    await saveSettings(settings);
+    setRefreshing(true);
+    await syncState(settings, true);
+    setRefreshing(false);
+    Alert.alert("Saved", "Settings updated.");
   };
 
   const onCopyCommand = async (cmd: string) => {
@@ -169,201 +309,248 @@ function Dashboard() {
 
   const onTestAlert = async () => {
     const ok = await sendTestNotification();
-    if (!ok) {
-      Alert.alert("Notifications Disabled", "Enable notifications in Android Settings for PTOD Agent.");
-    }
+    if (!ok) Alert.alert("Disabled", "Enable notifications in Android Settings.");
   };
 
+  const displayRun = events?.today?.platforms?.length ? events.today : events?.latestRun || events?.today || null;
   const byPlatform = new Map<string, PlatformStatus>();
-  for (const item of workerStatus?.platforms || []) {
-    byPlatform.set(item.platform, item);
-  }
-  const authAlerts =
-    workerStatus?.authAlerts ??
-    (workerStatus?.alerts || []).filter((a) => a.category === "auth" || a.status === "auth_expired");
-  const codeFailures =
-    workerStatus?.codeFailures ??
-    (workerStatus?.alerts || []).filter((a) => a.category === "code");
+  for (const item of displayRun?.platforms || []) byPlatform.set(item.platform, item);
+  const hero = heroSummary(events?.today || null);
+  const expiredCount = tokenHealth?.expired?.length || 0;
 
   return (
-    <SafeAreaView style={styles.safe}>
+    <SafeAreaView style={styles.safe} edges={["top", "bottom"]}>
       <StatusBar style="light" />
+      <NavigationBar style="dark" />
+
+      <View style={styles.header}>
+        <Text style={styles.brand}>PTOD Agent</Text>
+        <View style={styles.statusPill}>
+          <View style={[styles.dot, { backgroundColor: statusColor(renderHealth) }]} />
+          <Text style={styles.pillText}>{renderHealth === "online" ? "Live" : renderHealth}</Text>
+        </View>
+      </View>
+
       <ScrollView
-        contentContainerStyle={styles.container}
+        style={styles.flex}
+        contentContainerStyle={styles.content}
         refreshControl={<RefreshControl refreshing={refreshing} onRefresh={onRefresh} tintColor="#38bdf8" />}
       >
-        <View style={styles.header}>
-          <View>
-            <Text style={styles.title}>PTOD Agent</Text>
-            <Text style={styles.subtitle}>v{getInstalledVersion()} • Daily token & code monitor</Text>
-          </View>
-          <View style={[styles.pill, { borderColor: statusColor(renderHealth) }]}>
-            <View style={[styles.dot, { backgroundColor: statusColor(renderHealth) }]} />
-            <Text style={styles.pillText}>Render: {renderHealth}</Text>
-          </View>
-        </View>
+        {tab === "home" && (
+          <>
+            <View style={[styles.heroCard, { borderColor: hero.color }]}>
+              <Text style={styles.kicker}>TODAY • {events?.date || "—"}</Text>
+              {loading ? (
+                <ActivityIndicator color="#38bdf8" style={{ marginVertical: 14 }} />
+              ) : (
+                <>
+                  <Text style={[styles.heroTitle, { color: hero.color }]}>{hero.title}</Text>
+                  <Text style={styles.heroSub}>{hero.sub}</Text>
+                </>
+              )}
+              {lastSyncText ? <Text style={styles.syncMeta}>{lastSyncText} • Auto-syncing</Text> : null}
+              {error ? <Text style={styles.errText}>{error}</Text> : null}
+            </View>
 
-        {authAlerts.length > 0 && (
-          <View style={styles.authBanner}>
-            <Text style={styles.authTitle}>Token Expired — Action Required</Text>
-            {authAlerts.map((alert) => {
-              const meta = PLATFORM_META[alert.platform];
-              return (
-                <Text key={alert.platform} style={styles.authBody}>
-                  • {meta?.label || alert.platform} ({alert.status}): refresh {meta?.envVars || "credentials"}.
-                </Text>
-              );
-            })}
-          </View>
+            <View style={styles.listCard}>
+              {PLATFORM_ORDER.map((key, idx) => {
+                const meta = PLATFORM_META[key];
+                const item = byPlatform.get(key);
+                const status = item?.status || "pending";
+                const color =
+                  item?.category === "code"
+                    ? "#f59e0b"
+                    : item?.category === "auth"
+                      ? "#ef4444"
+                      : statusColor(status);
+                const tokState: TokenState = tokenHealth?.platforms?.[key]?.state || "unchecked";
+
+                return (
+                  <Pressable
+                    key={key}
+                    style={[styles.platformRow, idx > 0 && styles.rowDivider]}
+                    onPress={() => item && setSelectedPlatform(item)}
+                  >
+                    <View style={styles.flex}>
+                      <Text style={styles.rowTitle}>{meta.label}</Text>
+                      <Text style={styles.rowSub} numberOfLines={1}>
+                        {item?.title || `Token: ${tokenLabel(tokState)}`}
+                      </Text>
+                    </View>
+                    <View style={[styles.badge, { borderColor: color }]}>
+                      <Text style={[styles.badgeText, { color }]}>{status}</Text>
+                    </View>
+                  </Pressable>
+                );
+              })}
+            </View>
+
+            <Pressable style={styles.primaryBtn} onPress={onTrigger} disabled={triggering}>
+              <Text style={styles.primaryBtnText}>{triggering ? "Starting Run…" : "Run Now"}</Text>
+            </Pressable>
+          </>
         )}
 
-        {codeFailures.length > 0 && (
-          <View style={styles.codeBanner}>
-            <Text style={styles.codeTitle}>Code Submission Failed</Text>
-            {codeFailures.map((fail) => {
-              const meta = PLATFORM_META[fail.platform];
-              const cases =
-                fail.passedTestCases != null && fail.totalTestCases != null
-                  ? ` (${fail.passedTestCases}/${fail.totalTestCases} cases)`
-                  : "";
-              const effort = fail.reasoningEffort ? ` [${fail.reasoningEffort}]` : "";
-              return (
-                <Text key={fail.platform} style={styles.codeBody}>
-                  • {meta?.label || fail.platform}: {fail.status}
-                  {cases}
-                  {effort}
-                  {fail.title ? ` — ${fail.title}` : ""}
+        {tab === "tokens" && (
+          <>
+            <View style={styles.card}>
+              <Text style={styles.kicker}>LIVE TOKEN HEALTH</Text>
+              <Text style={styles.cardTitle}>
+                {expiredCount > 0 ? `${expiredCount} token(s) expired` : "Session status"}
+              </Text>
+              <Text style={styles.rowSub}>
+                {tokenHealth?.checked_at
+                  ? `Last checked ${tokenHealth.checked_at.slice(11, 16)} UTC`
+                  : "Tap Check Tokens to verify cookies live (no LLM cost)."}
+              </Text>
+              <Pressable style={styles.primaryBtn} onPress={onCheckTokens} disabled={checkingTokens}>
+                <Text style={styles.primaryBtnText}>
+                  {checkingTokens ? "Checking…" : "Check Tokens"}
                 </Text>
-              );
-            })}
-          </View>
-        )}
-
-        <View style={styles.card}>
-          <Text style={styles.cardLabel}>Today's Schedule</Text>
-          {loading ? (
-            <ActivityIndicator color="#38bdf8" style={{ marginVertical: 12 }} />
-          ) : (
-            <>
-              <Text style={styles.cardValue}>
-                {workerStatus?.targetIst || workerStatus?.status || "Not connected"}
-              </Text>
-              <Text style={styles.meta}>
-                Status: {workerStatus?.status || "—"}
-                {workerStatus?.dryRun === true ? " (dry run)" : ""}
-                {workerStatus?.finishedAt ? ` • Finished ${workerStatus.finishedAt.slice(11, 16)} UTC` : ""}
-              </Text>
-            </>
-          )}
-          {error ? <Text style={styles.errorText}>{error}</Text> : null}
-
-          <View style={styles.row}>
-            <Pressable style={styles.btnPrimary} onPress={onRefresh}>
-              <Text style={styles.btnText}>Check Now</Text>
-            </Pressable>
-            <Pressable style={styles.btnSecondary} onPress={onTrigger} disabled={triggering}>
-              <Text style={styles.btnText}>{triggering ? "Starting..." : "Run Now"}</Text>
-            </Pressable>
-          </View>
-          <View style={styles.row}>
-            <Pressable style={styles.btnGhost} onPress={onTestAlert}>
-              <Text style={styles.btnGhostText}>Test Alert</Text>
-            </Pressable>
-            <Pressable style={styles.btnGhost} onPress={() => void checkForUpdates(true)}>
-              <Text style={styles.btnGhostText}>{checkingUpdate ? "Checking…" : "Check Update"}</Text>
-            </Pressable>
-            <Pressable style={styles.btnGhost} onPress={() => setShowSettings((v) => !v)}>
-              <Text style={styles.btnGhostText}>{showSettings ? "Hide" : "Settings"}</Text>
-            </Pressable>
-          </View>
-        </View>
-
-        {showSettings && (
-          <View style={styles.card}>
-            <Text style={styles.cardLabel}>Connection Settings</Text>
-            <Text style={styles.inputLabel}>Cloudflare Worker URL</Text>
-            <TextInput
-              style={styles.input}
-              placeholder="https://ptod-agent-scheduler.<you>.workers.dev"
-              placeholderTextColor="#52525b"
-              autoCapitalize="none"
-              autoCorrect={false}
-              value={settings.workerUrl}
-              onChangeText={(v) => setSettings((s) => ({ ...s, workerUrl: v }))}
-            />
-            <Text style={styles.inputLabel}>Render URL</Text>
-            <TextInput
-              style={styles.input}
-              placeholder={DEFAULT_RENDER_URL}
-              placeholderTextColor="#52525b"
-              autoCapitalize="none"
-              autoCorrect={false}
-              value={settings.renderUrl}
-              onChangeText={(v) => setSettings((s) => ({ ...s, renderUrl: v }))}
-            />
-            <Text style={styles.inputLabel}>Agent Secret (stored in Android Keystore)</Text>
-            <TextInput
-              style={styles.input}
-              placeholder="Optional — only needed for Run Now"
-              placeholderTextColor="#52525b"
-              autoCapitalize="none"
-              autoCorrect={false}
-              secureTextEntry
-              value={settings.agentSecret}
-              onChangeText={(v) => setSettings((s) => ({ ...s, agentSecret: v }))}
-            />
-            <Pressable style={styles.btnPrimary} onPress={onSave}>
-              <Text style={styles.btnText}>Save & Refresh</Text>
-            </Pressable>
-          </View>
-        )}
-
-        <Text style={styles.sectionTitle}>Platforms</Text>
-        {PLATFORM_ORDER.map((key) => {
-          const meta = PLATFORM_META[key];
-          const item = byPlatform.get(key);
-          const status = item?.status || "waiting";
-          const color =
-            item?.category === "code"
-              ? "#f59e0b"
-              : item?.category === "auth"
-                ? "#ef4444"
-                : statusColor(status);
-          const cases =
-            item?.passedTestCases != null && item?.totalTestCases != null
-              ? `${item.passedTestCases}/${item.totalTestCases} test cases`
-              : "";
-          return (
-            <View key={key} style={styles.card}>
-              <View style={styles.platformHeader}>
-                <Text style={styles.platformName}>{meta.label}</Text>
-                <View style={[styles.badge, { borderColor: color }]}>
-                  <Text style={[styles.badgeText, { color }]}>{status}</Text>
-                </View>
-              </View>
-              {item?.title ? <Text style={styles.problemTitle}>{item.title}</Text> : null}
-              {cases || item?.reasoningEffort ? (
-                <Text style={styles.meta}>
-                  {[
-                    cases,
-                    item?.reasoningEffort ? `effort: ${item.reasoningEffort}` : "",
-                    item?.attemptsCount ? `${item.attemptsCount} attempt(s)` : "",
-                  ]
-                    .filter(Boolean)
-                    .join(" • ")}
-                </Text>
-              ) : null}
-              <Text style={styles.meta}>Env var: {meta.envVars}</Text>
-              <Text style={styles.hint}>
-                {item?.needsAttention ? item.actionRequired || item.errorMessage || meta.hint : meta.hint}
-              </Text>
-              <Pressable style={styles.copyBtn} onPress={() => onCopyCommand(meta.command)}>
-                <Text style={styles.copyText}>Copy Refresh Command</Text>
               </Pressable>
             </View>
+
+            {PLATFORM_ORDER.map((key) => {
+              const meta = PLATFORM_META[key];
+              const state: TokenState = tokenHealth?.platforms?.[key]?.state || "unchecked";
+              const color = tokenColor(state);
+              return (
+                <View key={key} style={styles.card}>
+                  <View style={styles.spaceBetween}>
+                    <Text style={styles.rowTitle}>{meta.label}</Text>
+                    <View style={[styles.badge, { borderColor: color }]}>
+                      <Text style={[styles.badgeText, { color }]}>{tokenLabel(state)}</Text>
+                    </View>
+                  </View>
+                  <Text style={styles.rowSub}>{meta.envVars}</Text>
+                  <Pressable style={styles.ghostBtn} onPress={() => onCopyCommand(meta.command)}>
+                    <Text style={styles.ghostBtnText}>Copy Refresh Command</Text>
+                  </Pressable>
+                </View>
+              );
+            })}
+          </>
+        )}
+
+        {tab === "settings" && (
+          <>
+            <View style={styles.card}>
+              <Text style={styles.kicker}>CONNECTION</Text>
+              <Text style={styles.inputLabel}>Worker URL</Text>
+              <TextInput
+                style={styles.input}
+                value={settings.workerUrl}
+                onChangeText={(v) => setSettings((s) => ({ ...s, workerUrl: v }))}
+                autoCapitalize="none"
+                autoCorrect={false}
+                placeholderTextColor="#52525b"
+              />
+              <Text style={styles.inputLabel}>Render URL</Text>
+              <TextInput
+                style={styles.input}
+                value={settings.renderUrl}
+                onChangeText={(v) => setSettings((s) => ({ ...s, renderUrl: v }))}
+                autoCapitalize="none"
+                autoCorrect={false}
+                placeholderTextColor="#52525b"
+              />
+              <Text style={styles.inputLabel}>Agent Secret (Keystore)</Text>
+              <TextInput
+                style={styles.input}
+                value={settings.agentSecret}
+                onChangeText={(v) => setSettings((s) => ({ ...s, agentSecret: v }))}
+                placeholder="Only needed for Run Now"
+                placeholderTextColor="#52525b"
+                autoCapitalize="none"
+                autoCorrect={false}
+                secureTextEntry
+              />
+              <Pressable style={styles.primaryBtn} onPress={onSaveSettings}>
+                <Text style={styles.primaryBtnText}>Save</Text>
+              </Pressable>
+            </View>
+
+            <View style={styles.card}>
+              <Text style={styles.kicker}>APP • v{getInstalledVersion()}</Text>
+              <Pressable style={styles.ghostBtn} onPress={onTestAlert}>
+                <Text style={styles.ghostBtnText}>Send Test Alert</Text>
+              </Pressable>
+              <Pressable style={styles.ghostBtn} onPress={() => void checkForUpdates(true)}>
+                <Text style={styles.ghostBtnText}>
+                  {checkingUpdate ? "Checking…" : "Check for Updates"}
+                </Text>
+              </Pressable>
+            </View>
+          </>
+        )}
+      </ScrollView>
+
+      <View style={styles.tabBar}>
+        {(
+          [
+            { id: "home", label: "Home" },
+            { id: "tokens", label: expiredCount > 0 ? `Tokens (${expiredCount})` : "Tokens" },
+            { id: "settings", label: "Settings" },
+          ] as Array<{ id: Tab; label: string }>
+        ).map((item) => {
+          const active = tab === item.id;
+          return (
+            <Pressable key={item.id} style={styles.tabItem} onPress={() => setTab(item.id)}>
+              <Text style={[styles.tabText, active && styles.tabTextActive]}>{item.label}</Text>
+              {active ? <View style={styles.tabIndicator} /> : null}
+            </Pressable>
           );
         })}
-      </ScrollView>
+      </View>
+
+      <Modal
+        visible={selectedPlatform != null}
+        transparent
+        animationType="fade"
+        onRequestClose={() => setSelectedPlatform(null)}
+      >
+        <View style={styles.backdrop}>
+          <View style={styles.modalCard}>
+            {selectedPlatform && (
+              <>
+                <Text style={styles.cardTitle}>
+                  {PLATFORM_META[selectedPlatform.platform]?.label || selectedPlatform.platform}
+                </Text>
+                <Text style={styles.rowSub}>{selectedPlatform.title || selectedPlatform.slug}</Text>
+                <Text style={styles.modalMeta}>Status: {selectedPlatform.status}</Text>
+                {selectedPlatform.passedTestCases != null && selectedPlatform.totalTestCases != null ? (
+                  <Text style={styles.modalMeta}>
+                    Test cases: {selectedPlatform.passedTestCases}/{selectedPlatform.totalTestCases}
+                  </Text>
+                ) : null}
+                {selectedPlatform.reasoningEffort ? (
+                  <Text style={styles.modalMeta}>
+                    Effort: {selectedPlatform.reasoningEffort} ({selectedPlatform.attemptsCount || 1} attempt)
+                  </Text>
+                ) : null}
+                {selectedPlatform.actionRequired || selectedPlatform.errorMessage ? (
+                  <Text style={styles.modalDetail}>
+                    {selectedPlatform.actionRequired || selectedPlatform.errorMessage}
+                  </Text>
+                ) : null}
+                {selectedPlatform.category === "auth" && (
+                  <Pressable
+                    style={styles.primaryBtn}
+                    onPress={() =>
+                      void onCopyCommand(PLATFORM_META[selectedPlatform.platform]?.command || "")
+                    }
+                  >
+                    <Text style={styles.primaryBtnText}>Copy Refresh Command</Text>
+                  </Pressable>
+                )}
+                <Pressable style={styles.ghostBtn} onPress={() => setSelectedPlatform(null)}>
+                  <Text style={styles.ghostBtnText}>Close</Text>
+                </Pressable>
+              </>
+            )}
+          </View>
+        </View>
+      </Modal>
 
       <UpdateModal
         visible={showUpdateModal}
@@ -387,40 +574,135 @@ export default function App() {
 }
 
 const styles = StyleSheet.create({
+  flex: { flex: 1 },
   safe: { flex: 1, backgroundColor: "#09090b" },
-  container: { padding: 16, gap: 12, paddingBottom: 32 },
-  header: { flexDirection: "row", justifyContent: "space-between", alignItems: "center", marginBottom: 4 },
-  title: { fontSize: 24, fontWeight: "700", color: "#fafafa" },
-  subtitle: { fontSize: 12, color: "#a1a1aa", marginTop: 2 },
-  pill: { flexDirection: "row", alignItems: "center", gap: 6, borderWidth: 1, borderRadius: 999, paddingHorizontal: 10, paddingVertical: 5 },
+  header: {
+    flexDirection: "row",
+    justifyContent: "space-between",
+    alignItems: "center",
+    paddingHorizontal: 20,
+    paddingTop: 12,
+    paddingBottom: 12,
+  },
+  brand: { color: "#fafafa", fontSize: 22, fontWeight: "700" },
+  statusPill: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 6,
+    backgroundColor: "#18181b",
+    borderRadius: 999,
+    paddingHorizontal: 10,
+    paddingVertical: 5,
+  },
   dot: { width: 8, height: 8, borderRadius: 4 },
-  pillText: { color: "#e4e4e7", fontSize: 12, fontWeight: "600" },
-  authBanner: { backgroundColor: "#450a0a", borderColor: "#ef4444", borderWidth: 1, borderRadius: 12, padding: 14, gap: 4 },
-  authTitle: { color: "#fecaca", fontWeight: "700", fontSize: 14 },
-  authBody: { color: "#fee2e2", fontSize: 13 },
-  codeBanner: { backgroundColor: "#451a03", borderColor: "#f59e0b", borderWidth: 1, borderRadius: 12, padding: 14, gap: 4 },
-  codeTitle: { color: "#fde68a", fontWeight: "700", fontSize: 14 },
-  codeBody: { color: "#fef3c7", fontSize: 13 },
-  card: { backgroundColor: "#18181b", borderColor: "#27272a", borderWidth: 1, borderRadius: 14, padding: 14, gap: 8 },
-  cardLabel: { color: "#a1a1aa", fontSize: 12, fontWeight: "600", textTransform: "uppercase" },
-  cardValue: { color: "#fafafa", fontSize: 18, fontWeight: "700" },
-  meta: { color: "#a1a1aa", fontSize: 12 },
-  hint: { color: "#d4d4d8", fontSize: 12, lineHeight: 17 },
-  errorText: { color: "#f87171", fontSize: 12 },
-  sectionTitle: { color: "#fafafa", fontSize: 16, fontWeight: "700", marginTop: 6 },
-  platformHeader: { flexDirection: "row", justifyContent: "space-between", alignItems: "center" },
-  platformName: { color: "#fafafa", fontSize: 16, fontWeight: "700" },
-  problemTitle: { color: "#e4e4e7", fontSize: 13, fontWeight: "500" },
-  badge: { borderWidth: 1, borderRadius: 999, paddingHorizontal: 10, paddingVertical: 2 },
+  pillText: { color: "#e4e4e7", fontSize: 12, fontWeight: "600", textTransform: "capitalize" },
+  content: { paddingHorizontal: 16, paddingBottom: 24, gap: 14 },
+  heroCard: {
+    backgroundColor: "#18181b",
+    borderWidth: 1,
+    borderRadius: 18,
+    padding: 20,
+    gap: 6,
+  },
+  kicker: { color: "#71717a", fontSize: 11, fontWeight: "700", letterSpacing: 0.8 },
+  heroTitle: { fontSize: 24, fontWeight: "700", marginTop: 2 },
+  heroSub: { color: "#d4d4d8", fontSize: 14, lineHeight: 20 },
+  syncMeta: { color: "#71717a", fontSize: 12, marginTop: 4 },
+  errText: { color: "#f87171", fontSize: 12, marginTop: 4 },
+  listCard: {
+    backgroundColor: "#18181b",
+    borderColor: "#27272a",
+    borderWidth: 1,
+    borderRadius: 16,
+    overflow: "hidden",
+  },
+  platformRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 12,
+    paddingHorizontal: 16,
+    paddingVertical: 15,
+  },
+  rowDivider: { borderTopWidth: 1, borderTopColor: "#27272a" },
+  rowTitle: { color: "#fafafa", fontSize: 16, fontWeight: "600" },
+  rowSub: { color: "#a1a1aa", fontSize: 12, marginTop: 2 },
+  badge: { borderWidth: 1, borderRadius: 999, paddingHorizontal: 10, paddingVertical: 3 },
   badgeText: { fontSize: 12, fontWeight: "600" },
-  row: { flexDirection: "row", gap: 8, marginTop: 4 },
-  btnPrimary: { flex: 1, backgroundColor: "#0284c7", borderRadius: 10, paddingVertical: 10, alignItems: "center" },
-  btnSecondary: { flex: 1, backgroundColor: "#27272a", borderRadius: 10, paddingVertical: 10, alignItems: "center" },
-  btnText: { color: "#fafafa", fontWeight: "600", fontSize: 13 },
-  btnGhost: { flex: 1, borderColor: "#3f3f46", borderWidth: 1, borderRadius: 10, paddingVertical: 8, alignItems: "center" },
-  btnGhostText: { color: "#d4d4d8", fontWeight: "600", fontSize: 12 },
-  copyBtn: { marginTop: 4, borderColor: "#0284c7", borderWidth: 1, borderRadius: 8, paddingVertical: 8, alignItems: "center" },
-  copyText: { color: "#38bdf8", fontSize: 12, fontWeight: "600" },
-  inputLabel: { color: "#d4d4d8", fontSize: 12, marginTop: 4 },
-  input: { backgroundColor: "#09090b", borderColor: "#3f3f46", borderWidth: 1, borderRadius: 8, paddingHorizontal: 10, paddingVertical: 8, color: "#fafafa", fontSize: 13 },
+  card: {
+    backgroundColor: "#18181b",
+    borderColor: "#27272a",
+    borderWidth: 1,
+    borderRadius: 16,
+    padding: 16,
+    gap: 10,
+  },
+  cardTitle: { color: "#fafafa", fontSize: 18, fontWeight: "700" },
+  spaceBetween: { flexDirection: "row", justifyContent: "space-between", alignItems: "center" },
+  primaryBtn: {
+    backgroundColor: "#0284c7",
+    borderRadius: 12,
+    paddingVertical: 13,
+    alignItems: "center",
+    marginTop: 2,
+  },
+  primaryBtnText: { color: "#fafafa", fontSize: 15, fontWeight: "700" },
+  ghostBtn: {
+    borderColor: "#3f3f46",
+    borderWidth: 1,
+    borderRadius: 10,
+    paddingVertical: 10,
+    alignItems: "center",
+  },
+  ghostBtnText: { color: "#e4e4e7", fontSize: 13, fontWeight: "600" },
+  inputLabel: { color: "#d4d4d8", fontSize: 12, marginTop: 2 },
+  input: {
+    backgroundColor: "#09090b",
+    borderColor: "#3f3f46",
+    borderWidth: 1,
+    borderRadius: 10,
+    paddingHorizontal: 12,
+    paddingVertical: 10,
+    color: "#fafafa",
+    fontSize: 13,
+  },
+  tabBar: {
+    flexDirection: "row",
+    backgroundColor: "#09090b",
+    borderTopWidth: 1,
+    borderTopColor: "#27272a",
+    paddingTop: 10,
+    paddingBottom: 10,
+  },
+  tabItem: { flex: 1, alignItems: "center", gap: 4 },
+  tabText: { color: "#71717a", fontSize: 13, fontWeight: "600" },
+  tabTextActive: { color: "#fafafa" },
+  tabIndicator: { width: 20, height: 2, borderRadius: 1, backgroundColor: "#38bdf8" },
+  backdrop: {
+    flex: 1,
+    backgroundColor: "rgba(0,0,0,0.75)",
+    justifyContent: "center",
+    alignItems: "center",
+    padding: 20,
+  },
+  modalCard: {
+    width: "100%",
+    maxWidth: 380,
+    backgroundColor: "#18181b",
+    borderColor: "#27272a",
+    borderWidth: 1,
+    borderRadius: 18,
+    padding: 20,
+    gap: 10,
+  },
+  modalMeta: { color: "#e4e4e7", fontSize: 13 },
+  modalDetail: {
+    backgroundColor: "#09090b",
+    borderColor: "#27272a",
+    borderWidth: 1,
+    borderRadius: 10,
+    padding: 12,
+    color: "#d4d4d8",
+    fontSize: 12,
+    lineHeight: 18,
+  },
 });

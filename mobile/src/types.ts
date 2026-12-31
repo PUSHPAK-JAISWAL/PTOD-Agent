@@ -23,12 +23,37 @@ export interface WorkerStatus {
   elapsedMs?: number | null;
   httpStatus?: number;
   finishedAt?: string;
+  triggeredAt?: string;
   error?: string;
   detail?: string;
   platforms?: PlatformStatus[];
   authAlerts?: PlatformStatus[];
   codeFailures?: PlatformStatus[];
   alerts?: PlatformStatus[];
+}
+
+export type TokenState = "valid" | "expired" | "missing" | "error" | "unchecked";
+
+export interface PlatformTokenHealth {
+  platform: string;
+  state: TokenState;
+  http_status?: number | null;
+}
+
+export interface TokenHealth {
+  checked_at: string | null;
+  platforms: Record<string, PlatformTokenHealth>;
+  expired: string[];
+  missing: string[];
+}
+
+export interface WorkerEvents {
+  date: string;
+  today: WorkerStatus;
+  latestRun: WorkerStatus | null;
+  tokenHealth: TokenHealth | null;
+  updatedAt: string;
+  revision: string;
 }
 
 export interface AppSettings {

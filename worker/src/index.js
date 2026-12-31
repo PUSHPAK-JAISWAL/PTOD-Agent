@@ -157,6 +157,47 @@ async function wakeRender(baseUrl) {
   return false;
 }
 
+const LATEST_RUN_KEY = "latest_run";
+const TOKENS_KEY = "tokens:latest";
+
+function jsonWithCors(payload, status = 200) {
+  return new Response(JSON.stringify(payload), {
+    status,
+    headers: {
+      "Content-Type": "application/json",
+      "Access-Control-Allow-Origin": "*",
+      "Access-Control-Allow-Methods": "GET,POST,OPTIONS",
+      "Access-Control-Allow-Headers": "Content-Type,X-Agent-Secret",
+      "Cache-Control": "no-store",
+    },
+  });
+}
+
+async function fetchAndCacheTokenHealth(env) {
+  if (!env.RENDER_URL || !env.AGENT_SECRET) return null;
+  const tokensUrl = `${env.RENDER_URL.replace(/\/$/, "")}/tokens/status`;
+  try {
+    const resp = await fetch(tokensUrl, {
+      method: "GET",
+      headers: { "X-Agent-Secret": env.AGENT_SECRET },
+    });
+    if (!resp.ok) {
+      logEvent("token_check_failed", { httpStatus: resp.status });
+      return null;
+    }
+    const data = await resp.json();
+    await env.POTD_KV.put(TOKENS_KEY, JSON.stringify(data), { expirationTtl: KV_TTL_SECONDS });
+    logEvent("token_check_ok", {
+      expired: data?.expired || [],
+      missing: data?.missing || [],
+    });
+    return data;
+  } catch (err) {
+    logEvent("token_check_error", { error: String(err).slice(0, 160) });
+    return null;
+  }
+}
+
 async function wakeAndTrigger(env, kvKey, record) {
   try {
     logEvent("run_start", { date: record.date, trigger: record.status });
@@ -188,6 +229,8 @@ async function wakeAndTrigger(env, kvKey, record) {
       detail: resp.ok ? "" : bodyText.slice(0, 500),
     };
     await env.POTD_KV.put(kvKey, JSON.stringify(updated), { expirationTtl: KV_TTL_SECONDS });
+    await env.POTD_KV.put(LATEST_RUN_KEY, JSON.stringify(updated), { expirationTtl: KV_TTL_SECONDS });
+    await fetchAndCacheTokenHealth(env);
     logEvent(resp.ok ? "run_completed" : "run_failed", {
       date: record.date,
       httpStatus: resp.status,
@@ -204,6 +247,7 @@ async function wakeAndTrigger(env, kvKey, record) {
       error: String(err),
     };
     await env.POTD_KV.put(kvKey, JSON.stringify(failed), { expirationTtl: KV_TTL_SECONDS });
+    await env.POTD_KV.put(LATEST_RUN_KEY, JSON.stringify(failed), { expirationTtl: KV_TTL_SECONDS });
     logEvent("run_error", { date: record.date, error: String(err).slice(0, 200) });
     return failed;
   }
@@ -247,22 +291,54 @@ export default {
     const { date } = getIstParts();
     const kvKey = `schedule:${date}`;
 
+    if (request.method === "OPTIONS") {
+      return jsonWithCors({ ok: true }, 204);
+    }
+
     if (url.pathname === "/status" && request.method === "GET") {
       const raw = await env.POTD_KV.get(kvKey);
-      return Response.json(raw ? JSON.parse(raw) : { date, status: "not_scheduled" });
+      return jsonWithCors(raw ? JSON.parse(raw) : { date, status: "not_scheduled" });
+    }
+
+    if (url.pathname === "/events" && request.method === "GET") {
+      const [todayRaw, latestRaw, tokensRaw] = await Promise.all([
+        env.POTD_KV.get(kvKey),
+        env.POTD_KV.get(LATEST_RUN_KEY),
+        env.POTD_KV.get(TOKENS_KEY),
+      ]);
+      const today = todayRaw ? JSON.parse(todayRaw) : { date, status: "not_scheduled" };
+      const latestRun = latestRaw ? JSON.parse(latestRaw) : null;
+      const tokenHealth = tokensRaw ? JSON.parse(tokensRaw) : null;
+      const updatedAt =
+        today?.finishedAt || today?.triggeredAt || latestRun?.finishedAt || tokenHealth?.checked_at || "";
+      const revision = `${date}:${today?.status || ""}:${today?.finishedAt || ""}:${tokenHealth?.checked_at || ""}`;
+      return jsonWithCors({ date, today, latestRun, tokenHealth, updatedAt, revision });
+    }
+
+    if (url.pathname === "/tokens" && request.method === "GET") {
+      const shouldRefresh = url.searchParams.get("refresh") === "1";
+      let tokenHealth = null;
+      if (shouldRefresh) {
+        tokenHealth = await fetchAndCacheTokenHealth(env);
+      }
+      if (!tokenHealth) {
+        const cached = await env.POTD_KV.get(TOKENS_KEY);
+        tokenHealth = cached ? JSON.parse(cached) : null;
+      }
+      return jsonWithCors(tokenHealth || { checked_at: null, platforms: {}, expired: [], missing: [] });
     }
 
     if (url.pathname === "/trigger" && request.method === "POST") {
       const secret = request.headers.get("X-Agent-Secret");
       if (!env.AGENT_SECRET || secret !== env.AGENT_SECRET) {
-        return Response.json({ error: "unauthorized" }, { status: 401 });
+        return jsonWithCors({ error: "unauthorized" }, 401);
       }
       const record = { date, status: "manual_triggered", triggeredAt: new Date().toISOString() };
       logEvent("manual_trigger", { date });
       ctx.waitUntil(wakeAndTrigger(env, kvKey, record));
-      return Response.json({ ok: true, status: "triggered" }, { status: 202 });
+      return jsonWithCors({ ok: true, status: "triggered" }, 202);
     }
 
-    return Response.json({ service: "ptod-agent-scheduler", ok: true });
+    return jsonWithCors({ service: "ptod-agent-scheduler", ok: true });
   },
 };

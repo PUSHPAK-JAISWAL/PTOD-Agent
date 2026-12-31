@@ -7,7 +7,7 @@ from fastapi import FastAPI, Header, HTTPException
 from pydantic import BaseModel, Field
 
 from ptod_agent.config import get_settings
-from ptod_agent.platforms import gfg_client, leetcode_client, tuf_client
+from ptod_agent.platforms import gfg_client, leetcode_client, token_health, tuf_client
 from ptod_agent.runtime import dry_run_override, send_notification
 
 PlatformName = Literal["leetcode", "gfg", "tuf"]
@@ -24,6 +24,16 @@ class RunRequest(BaseModel):
 @app.get("/health")
 async def health() -> dict[str, str]:
     return {"status": "ok"}
+
+
+@app.get("/tokens/status")
+async def tokens_status(x_agent_secret: str | None = Header(default=None)) -> dict:
+    settings = get_settings()
+    if not settings.agent_secret:
+        raise HTTPException(status_code=500, detail="AGENT_SECRET is not configured")
+    if not x_agent_secret or not hmac.compare_digest(x_agent_secret, settings.agent_secret):
+        raise HTTPException(status_code=401, detail="Invalid agent secret")
+    return await token_health.check_all_tokens(settings)
 
 
 @app.get("/potd/{platform}")

@@ -264,7 +264,7 @@ describe("ptod-agent Cloudflare Worker", () => {
 
       await ctx.flush();
 
-      assert.equal(calls.length, 4);
+      assert.equal(calls.length, 5);
       assert.deepEqual(
         calls.map((c) => `${c.init.method} ${c.url}`),
         [
@@ -272,6 +272,7 @@ describe("ptod-agent Cloudflare Worker", () => {
           "GET https://ptod-agent.onrender.com/health",
           "GET https://ptod-agent.onrender.com/health",
           "POST https://ptod-agent.onrender.com/run",
+          "GET https://ptod-agent.onrender.com/tokens/status",
         ],
       );
       assert.deepEqual(sleepCalls, [5000, 5000]);
@@ -578,12 +579,65 @@ describe("ptod-agent Cloudflare Worker", () => {
         [
           "GET https://ptod-agent.onrender.com/health",
           "POST https://ptod-agent.onrender.com/run",
+          "GET https://ptod-agent.onrender.com/tokens/status",
         ],
       );
       assert.equal(calls[1].init.headers["X-Agent-Secret"], "test-secret-123");
       const saved = JSON.parse(await env.POTD_KV.get("schedule:2026-12-31"));
       assert.equal(saved.status, "done");
       assert.equal(saved.httpStatus, 200);
+    });
+
+    it("GET /events returns today, latestRun, and tokenHealth snapshot", async () => {
+      Date.now = () => Date.UTC(2026, 11, 31, 4, 0, 0);
+      const env = createEnv();
+      const ctx = createFakeCtx();
+      await env.POTD_KV.put(
+        "latest_run",
+        JSON.stringify({ date: "2026-12-30", status: "done", finishedAt: "2026-12-30T05:00:00Z" }),
+      );
+      await env.POTD_KV.put(
+        "tokens:latest",
+        JSON.stringify({ checked_at: "2026-12-31T03:00:00Z", platforms: {}, expired: ["gfg"], missing: [] }),
+      );
+
+      const resp = await worker.fetch(new Request("https://worker.example/events"), env, ctx);
+      assert.equal(resp.status, 200);
+      const body = await resp.json();
+      assert.equal(body.date, "2026-12-31");
+      assert.equal(body.today.status, "not_scheduled");
+      assert.equal(body.latestRun.date, "2026-12-30");
+      assert.deepEqual(body.tokenHealth.expired, ["gfg"]);
+      assert.ok(body.revision);
+    });
+
+    it("GET /tokens?refresh=1 queries Render /tokens/status and caches result", async () => {
+      const env = createEnv();
+      const ctx = createFakeCtx();
+      const mockHealth = {
+        checked_at: "2026-12-31T05:00:00Z",
+        platforms: {
+          leetcode: { platform: "leetcode", state: "valid", http_status: 200 },
+          gfg: { platform: "gfg", state: "expired", http_status: 403 },
+          tuf: { platform: "tuf", state: "valid", http_status: 200 },
+        },
+        expired: ["gfg"],
+        missing: [],
+      };
+      globalThis.fetch = async (url, init = {}) => {
+        assert.equal(String(url), "https://ptod-agent.onrender.com/tokens/status");
+        assert.equal(init.headers["X-Agent-Secret"], "test-secret-123");
+        return new Response(JSON.stringify(mockHealth), { status: 200 });
+      };
+
+      const resp = await worker.fetch(
+        new Request("https://worker.example/tokens?refresh=1"),
+        env,
+        ctx,
+      );
+      assert.equal(resp.status, 200);
+      assert.deepEqual(await resp.json(), mockHealth);
+      assert.deepEqual(JSON.parse(await env.POTD_KV.get("tokens:latest")), mockHealth);
     });
 
     it("returns service info on unknown routes", async () => {
