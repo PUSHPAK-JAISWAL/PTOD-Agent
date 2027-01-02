@@ -423,6 +423,7 @@ function Dashboard() {
                     </View>
                   </View>
                   <Text style={styles.rowSub}>{meta.envVars}</Text>
+                  <Text style={styles.rowSub}>{meta.hint}</Text>
                   <Pressable style={styles.ghostBtn} onPress={() => onCopyCommand(meta.command)}>
                     <Text style={styles.ghostBtnText}>Copy Refresh Command</Text>
                   </Pressable>

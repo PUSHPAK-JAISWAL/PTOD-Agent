@@ -8,20 +8,20 @@ export const PLATFORM_META: Record<
   leetcode: {
     label: "LeetCode",
     envVars: "LEETCODE_SESSION, LEETCODE_CSRFTOKEN",
-    command: "uv run python scripts/update_tokens.py --sync-render --deploy",
-    hint: "Copy LEETCODE_SESSION and csrftoken from DevTools -> Application -> Cookies -> leetcode.com.",
+    command: "uv run python scripts/update_tokens.py",
+    hint: "Copy LEETCODE_SESSION and csrftoken from DevTools -> Application -> Cookies -> leetcode.com. Add --sync-render --deploy if RENDER_API_KEY is set.",
   },
   gfg: {
     label: "GeeksforGeeks",
     envVars: "GFG_COOKIE",
-    command: "uv run python scripts/import_curl.py --clipboard --sync-render --deploy",
-    hint: "Click Submit on GFG, copy POST .../submit/compile/ as cURL in DevTools -> Network -> Fetch/XHR.",
+    command: "uv run python scripts/import_curl.py --clipboard",
+    hint: "Click Submit on GFG, copy POST .../submit/compile/ as cURL (bash or cmd). Add --sync-render --deploy if RENDER_API_KEY is set.",
   },
   tuf: {
     label: "takeUforward",
-    envVars: "TUF_COOKIE",
-    command: "uv run python scripts/import_curl.py --clipboard --sync-render --deploy",
-    hint: "Use Google Login (30-day session) on TUF, then copy a judge/submit request as cURL.",
+    envVars: "TUF_COOKIE (session_token=...)",
+    command: "uv run python scripts/import_curl.py --clipboard",
+    hint: "Use Google Login on TUF (avoid 1-day OTP), copy judge/submit as cURL (bash or cmd). Only session_token=... is saved.",
   },
 };
 
