@@ -36,13 +36,17 @@ except ImportError:
 
 def _normalize_curl(raw: str) -> str:
     text = raw.strip()
-    text = re.sub(r"\^\r?\n", " ", text)
-    text = re.sub(r"`\r?\n", " ", text)
-    text = re.sub(r"\\\r?\n", " ", text)
-    if '^"' in text:
-        text = text.replace('^\\^"', '\\"').replace('^"', '"')
+    is_cmd = '^"' in text or "^\r\n" in text or "^\n" in text
+    if is_cmd:
+        text = re.sub(r"\^\r?\n\s*", " ", text)
+        text = text.replace("^\\^\"", '\\"')
+        text = text.replace("^\\^\\", "\\\\")
+        text = text.replace('^"', '"')
         text = text.replace("^%", "%").replace("^$", "$")
         text = re.sub(r"\^([(){}\[\]<>&|^])", r"\1", text)
+    else:
+        text = re.sub(r"`\r?\n\s*", " ", text)
+        text = re.sub(r"\\\r?\n\s*", " ", text)
     return text
 
 
@@ -67,7 +71,15 @@ def parse_curl_command(raw: str) -> dict:
     if not normalized:
         raise ValueError("Empty cURL input")
 
-    tokens = shlex.split(normalized, posix=True)
+    try:
+        tokens = shlex.split(normalized, posix=True)
+    except ValueError:
+        url_match = re.search(r'(?:--url\s+)?["\']?(https?://[^\s"\']+)', normalized)
+        cookie_match = re.search(r'(?:-b|--cookie|-H\s+["\']cookie:\s*)\s*["\']([^"\']+)["\']', normalized, re.IGNORECASE)
+        if not url_match:
+            raise ValueError("Could not parse cURL command (copy via DevTools -> Copy as cURL bash/cmd).") from None
+        headers_fb = {"cookie": cookie_match.group(1).strip()} if cookie_match else {}
+        return {"method": "POST" if "--data" in normalized else "GET", "url": url_match.group(1), "headers": headers_fb, "body": None}
     if tokens and tokens[0].lower().endswith("curl"):
         tokens = tokens[1:]
 
@@ -104,7 +116,12 @@ def parse_curl_command(raw: str) -> dict:
             i += 1
 
     if not url:
-        raise ValueError("No URL found in cURL command")
+        url_match = re.search(r"https?://[^\s\"']+", normalized)
+        if url_match:
+            url = url_match.group(0)
+    if not url:
+        preview = " ".join(normalized.split())[:60]
+        raise ValueError(f"No URL found in cURL command (starts with: {preview!r})")
     if not method:
         method = "POST" if body is not None else "GET"
 
@@ -136,14 +153,13 @@ def extract_tokens_from_curl(parsed: dict) -> dict[str, str]:
 
     elif host == "takeuforward.org" or host.endswith(".takeuforward.org"):
         cookies = _parse_cookie_string(cookie_header, "takeuforward.org")
-        filtered = filter_cookie_header(cookies, "takeuforward.org")
-        if filtered:
-            updates["TUF_COOKIE"] = filtered
-        auth = headers.get("authorization", "")
-        if auth.lower().startswith("bearer "):
-            token = auth.split(None, 1)[1].strip()
-            if token:
-                updates["TUF_TOKEN"] = token
+        session_cookie = next((c["value"] for c in cookies if c["name"] == "session_token"), "")
+        if session_cookie:
+            updates["TUF_COOKIE"] = f"session_token={session_cookie}"
+        else:
+            filtered = filter_cookie_header(cookies, "takeuforward.org")
+            if filtered:
+                updates["TUF_COOKIE"] = filtered
 
     return updates
 
@@ -151,9 +167,16 @@ def extract_tokens_from_curl(parsed: dict) -> dict[str, str]:
 def _read_clipboard() -> str:
     if sys.platform == "win32":
         proc = subprocess.run(
-            ["powershell", "-NoProfile", "-Command", "Get-Clipboard -Raw"],
+            [
+                "powershell",
+                "-NoProfile",
+                "-Command",
+                "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; Get-Clipboard -Raw",
+            ],
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             check=False,
         )
         return proc.stdout if proc.returncode == 0 else ""

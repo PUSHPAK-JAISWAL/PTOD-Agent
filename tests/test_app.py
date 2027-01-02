@@ -1373,8 +1373,22 @@ def test_import_curl_extracts_leetcode_and_tuf_tokens():
     )
     assert mod.extract_tokens_from_curl(mod.parse_curl_command(tuf_raw)) == {
         "TUF_COOKIE": "tuf_sid=abc",
-        "TUF_TOKEN": "tuf-jwt-secret",
     }
+
+
+def test_import_curl_windows_cmd_tuf_format():
+    mod = _load_import_curl_module()
+    raw = (
+        'curl --url ^"https://backend-go.takeuforward.org/api/v1/plus/judge/submit^" ^\n'
+        '  -H ^"content-type: application/json^" ^\n'
+        '  -b ^"_ga=GA1.1.1; session_token=fake.jwt.sig; __gads=drop; FCCDCF=^%^5B^%^5D^" ^\n'
+        '  -H ^"sec-ch-ua: ^\\^"Chromium^\\^";v=^\\^"158^\\^"^" ^\n'
+        '  --data-raw ^"^{^\\^"usercode^\\^":^\\^"class Solution ^{^\\^\\n return 1;^}^\\^",^\\^"problem_id^\\^":^\\^"924^\\^"^}^"'
+    )
+    parsed = mod.parse_curl_command(raw)
+    assert parsed["method"] == "POST"
+    assert parsed["url"] == "https://backend-go.takeuforward.org/api/v1/plus/judge/submit"
+    assert mod.extract_tokens_from_curl(parsed) == {"TUF_COOKIE": "session_token=fake.jwt.sig"}
 
 
 def test_discover_chrome_cdp_url(tmp_path):

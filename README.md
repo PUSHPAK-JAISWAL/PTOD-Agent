@@ -160,13 +160,15 @@ Tokens do **not** change on every submission — only refresh a platform when it
 | :--- | :--- | :--- | :--- |
 | **LeetCode** | `LEETCODE_SESSION`, `LEETCODE_CSRFTOKEN` | Weeks–months | DevTools → Application → Cookies → `uv run python scripts/update_tokens.py --sync-render --deploy` |
 | **GeeksforGeeks** | `GFG_COOKIE` (needs `oauthToken` + `gfguserName` + `csrftoken`) | ~90 days | Click Submit → DevTools Network → Copy `submit/compile/` as cURL → `uv run python scripts/import_curl.py --clipboard --sync-render --deploy` |
-| **takeUforward** | `TUF_COOKIE` (`TUF_TOKEN` is **not** needed) | 30 days (**Google Login**; avoid 1-day OTP) | Click Submit → DevTools Network → Copy `judge/submit` as cURL → `uv run python scripts/import_curl.py --clipboard --sync-render --deploy` |
+| **takeUforward** | `TUF_COOKIE` (`session_token=...`; `TUF_TOKEN` is **not** needed) | 30 days (**Google Login**; avoid 1-day OTP) | Click Submit → DevTools Network → Copy `judge/submit` as cURL (`bash` or `cmd`) → `uv run python scripts/import_curl.py --clipboard` |
 
-To push tokens straight from local `.env` to Render without re-pasting:
-```powershell
-uv run python scripts/update_tokens.py --from-env --sync-render --deploy
-```
-*(Requires `RENDER_API_KEY` and `RENDER_SERVICE_ID` in `.env`. Uses Render's safe per-key endpoint so unrelated env vars like `GROQ_API_KEY` and `AGENT_SECRET` are never wiped.)*
+**Two ways to update Render env vars:**
+1. **Automatic (`--sync-render --deploy`)**: Set `RENDER_API_KEY` (from Render Dashboard → Account Settings → API Keys) and `RENDER_SERVICE_ID` (from the Render service URL, e.g. `srv-...`) in your local `.env`, then run:
+   ```powershell
+   uv run python scripts/update_tokens.py --from-env --sync-render --deploy
+   ```
+   *(Uses Render's safe per-key endpoint `PUT /v1/services/{id}/env-vars/{key}`, so unrelated vars like `GROQ_API_KEY` and `AGENT_SECRET` are never wiped.)*
+2. **Manual (without Render API key)**: Run `uv run python scripts/import_curl.py --clipboard` (saves clean cookies to local `.env`), then copy the updated value from `.env` into **Render → Environment** and save. For TUF, only `session_token=...` is needed in `TUF_COOKIE`.
 
 ## Android Monitor App (`mobile/`)
 
